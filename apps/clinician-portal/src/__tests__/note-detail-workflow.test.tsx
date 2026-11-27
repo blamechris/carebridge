@@ -66,8 +66,10 @@ const invalidateList = vi.fn<(input: { patientId: string }) => Promise<void>>();
 
 function mockMutation<Input>(mutationFn: (input: Input) => Promise<void>) {
   return {
-    useMutation: ({ onSuccess }: { onSuccess: () => Promise<void> }) =>
-      useMutation({ mutationFn, onSuccess }),
+    useMutation: (handlers: {
+      onSuccess: () => Promise<void>;
+      onError?: (error: Error) => Promise<void>;
+    }) => useMutation({ mutationFn, ...handlers }),
   };
 }
 
@@ -207,6 +209,7 @@ describe("Note detail workflow", () => {
     expect(amend).toHaveBeenCalledTimes(1);
     expect(amend).toHaveBeenCalledWith({
       noteId: cosignedNote.id,
+      expectedVersion: cosignedNote.version,
       reason: "Clarify the planned follow-up interval.",
       sections: [{
         ...originalSections[0],
@@ -248,6 +251,55 @@ describe("Note detail workflow", () => {
     expect(reason).toHaveValue("Clarify the plan.");
     expect(screen.getByRole("button", { name: "Save Amendment" })).toBeEnabled();
     expect(invalidateDetail).not.toHaveBeenCalled();
+  });
+
+  it("preserves a stale draft and reopens the editor against the refreshed note", async () => {
+    const latest = originalSections[0]!;
+    const newerVersion = signedNote.version + 1;
+    const newestSections = [{
+      ...latest,
+      fields: [
+        { ...latest.fields[0]!, value: "Follow-up recorded by another clinician" },
+        latest.fields[1]!,
+      ],
+    }];
+    invalidateDetail.mockImplementationOnce(async () => {
+      detail = {
+        note: { ...signedNote, status: "amended", version: newerVersion, sections: newestSections },
+        versions: [],
+      };
+    });
+    amend.mockRejectedValueOnce(Object.assign(new Error("This note has a newer version."), {
+      data: { code: "CONFLICT" },
+    }));
+    renderDetail();
+
+    fireEvent.click(screen.getByRole("button", { name: "Amend Note" }));
+    fireEvent.change(screen.getByLabelText("Follow-up"), { target: { value: "My draft follow-up" } });
+    fireEvent.change(screen.getByLabelText(/Amendment Reason/), { target: { value: "My draft reason" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Amendment" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/newer version/);
+    expect(invalidateDetail).toHaveBeenCalledWith({ id: signedNote.id });
+    expect(screen.getByLabelText("Follow-up")).toHaveValue("My draft follow-up");
+    expect(screen.getByLabelText(/Amendment Reason/)).toHaveValue("My draft reason");
+    expect(screen.getByRole("button", { name: "Save Amendment" })).toBeDisabled();
+    expect(amend).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      expectedVersion: signedNote.version,
+    }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Amend Note" }));
+    expect(screen.getByLabelText("Follow-up")).toHaveValue("Follow-up recorded by another clinician");
+    fireEvent.change(screen.getByLabelText(/Amendment Reason/), {
+      target: { value: "Clarify the updated follow-up" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save Amendment" }));
+
+    await waitFor(() => expect(amend).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      expectedVersion: newerVersion,
+      sections: newestSections,
+    })));
   });
 
   it("explains the disabled cosign and amend actions when a nurse reads a signed note", () => {

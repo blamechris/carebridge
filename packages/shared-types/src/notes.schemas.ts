@@ -49,10 +49,12 @@ export const cosignNoteSchema = z.object({
 /**
  * Amend a signed or cosigned clinical note. Requires a non-empty reason
  * (trimmed) to satisfy HIPAA amendment audit semantics. The reason is
- * stored alongside the new version in the audit trail.
+ * stored alongside the new version in the audit trail. expectedVersion
+ * is the note version captured when the editor opened.
  */
 export const amendNoteSchema = z.object({
   noteId: z.string().uuid(),
+  expectedVersion: z.number().int().positive(),
   sections: z.array(noteSectionSchema).min(1),
   reason: z
     .string()

@@ -73,20 +73,23 @@ function SectionView({ section }: { section: NoteSection }) {
 function AmendmentForm({
   note,
   isPending,
+  conflict,
   error,
   onCancel,
   onSave,
 }: {
   note: ClinicalNote;
   isPending: boolean;
+  conflict: boolean;
   error?: string;
   onCancel: () => void;
-  onSave: (sections: NoteSection[], reason: string) => void;
+  onSave: (sections: NoteSection[], reason: string, expectedVersion: number) => void;
 }) {
   const [sections, setSections] = useState(note.sections);
   const [baseVersion] = useState(note.version);
   const [reason, setReason] = useState("");
   const noteChanged = !isPending && note.version !== baseVersion;
+  const canSave = !isPending && !noteChanged && !conflict && reason.trim().length > 0;
 
   function updateSection(index: number, update: (section: NoteSection) => NoteSection) {
     setSections((current) =>
@@ -98,8 +101,8 @@ function AmendmentForm({
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (isPending || noteChanged || !reason.trim()) return;
-    onSave(sections, reason.trim());
+    if (!canSave) return;
+    onSave(sections, reason.trim(), baseVersion);
   }
 
   return (
@@ -170,7 +173,7 @@ function AmendmentForm({
             <button
               type="submit"
               className="btn btn-primary btn-sm"
-              disabled={noteChanged || !reason.trim()}
+              disabled={!canSave}
             >
               {isPending ? "Saving Amendment..." : "Save Amendment"}
             </button>
@@ -214,6 +217,11 @@ function NoteDetailContent({ noteId }: { noteId: string }) {
   const signMutation = trpc.notes.sign.useMutation({ onSuccess: refreshNote });
   const cosignMutation = trpc.notes.cosign.useMutation({ onSuccess: refreshNote });
   const amendMutation = trpc.notes.amend.useMutation({
+    onError: async (error) => {
+      if (error.data?.code === "CONFLICT") {
+        await refreshNote();
+      }
+    },
     onSuccess: async () => {
       await refreshNote();
       setIsEditing(false);
@@ -395,13 +403,19 @@ function NoteDetailContent({ noteId }: { noteId: string }) {
         <AmendmentForm
           note={note}
           isPending={amendMutation.isPending}
+          conflict={amendMutation.error?.data?.code === "CONFLICT"}
           error={amendMutation.error?.message}
           onCancel={() => {
             amendMutation.reset();
             setIsEditing(false);
           }}
-          onSave={(sections, reason) => {
-            void runAction(() => amendMutation.mutateAsync({ noteId, sections, reason }));
+          onSave={(sections, reason, expectedVersion) => {
+            void runAction(() => amendMutation.mutateAsync({
+              noteId,
+              sections,
+              reason,
+              expectedVersion,
+            }));
           }}
         />
       ) : (
