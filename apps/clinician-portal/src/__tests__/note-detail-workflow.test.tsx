@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import type {
   AmendNoteInput,
   ClinicalNote,
@@ -62,7 +62,32 @@ const sign = vi.fn<(input: { noteId: string }) => Promise<void>>();
 const cosign = vi.fn<(input: { noteId: string }) => Promise<void>>();
 const amend = vi.fn<(input: AmendNoteInput) => Promise<void>>();
 const invalidateDetail = vi.fn<(input: { id: string }) => Promise<void>>();
+const refetchDetail = vi.fn<() => Promise<typeof detail>>();
 const invalidateList = vi.fn<(input: { patientId: string }) => Promise<void>>();
+
+function useMockNoteQuery() {
+  const [error, setError] = useState<Error | null>(null);
+  const [isFetching, setIsFetching] = useState(false);
+
+  return {
+    data: detail,
+    isLoading: false,
+    isError: error !== null,
+    error,
+    isFetching,
+    async refetch() {
+      setIsFetching(true);
+      try {
+        detail = await refetchDetail();
+        setError(null);
+      } catch (failure) {
+        setError(failure as Error);
+      } finally {
+        setIsFetching(false);
+      }
+    },
+  };
+}
 
 function mockMutation<Input>(mutationFn: (input: Input) => Promise<void>) {
   return {
@@ -106,7 +131,7 @@ vi.mock("@/lib/trpc", () => ({
     }),
     notes: {
       getById: {
-        useQuery: () => ({ data: detail, isLoading: false, isError: false }),
+        useQuery: useMockNoteQuery,
       },
       get sign() { return mockMutation(sign); },
       get cosign() { return mockMutation(cosign); },
@@ -134,6 +159,7 @@ beforeEach(() => {
   cosign.mockReset().mockResolvedValue(undefined);
   amend.mockReset().mockResolvedValue(undefined);
   invalidateDetail.mockReset().mockResolvedValue(undefined);
+  refetchDetail.mockReset().mockImplementation(async () => detail);
   invalidateList.mockReset().mockResolvedValue(undefined);
 });
 
@@ -253,7 +279,7 @@ describe("Note detail workflow", () => {
     expect(invalidateDetail).not.toHaveBeenCalled();
   });
 
-  it("preserves a stale draft and reopens the editor against the refreshed note", async () => {
+  it("preserves a stale draft when refresh fails and reopens against the retried note", async () => {
     const latest = originalSections[0]!;
     const newerVersion = signedNote.version + 1;
     const newestSections = [{
@@ -263,12 +289,12 @@ describe("Note detail workflow", () => {
         latest.fields[1]!,
       ],
     }];
-    invalidateDetail.mockImplementationOnce(async () => {
-      detail = {
-        note: { ...signedNote, status: "amended", version: newerVersion, sections: newestSections },
-        versions: [],
-      };
-    });
+    let finishRetry!: (result: typeof detail) => void;
+    refetchDetail
+      .mockRejectedValueOnce(new Error("Network connection lost"))
+      .mockReturnValueOnce(new Promise<typeof detail>((resolve) => {
+        finishRetry = resolve;
+      }));
     amend.mockRejectedValueOnce(Object.assign(new Error("This note has a newer version."), {
       data: { code: "CONFLICT" },
     }));
@@ -279,14 +305,33 @@ describe("Note detail workflow", () => {
     fireEvent.change(screen.getByLabelText(/Amendment Reason/), { target: { value: "My draft reason" } });
     fireEvent.click(screen.getByRole("button", { name: "Save Amendment" }));
 
+    expect(await screen.findByRole("status")).toHaveTextContent("Could not refresh the note");
     expect(await screen.findByRole("alert")).toHaveTextContent(/newer version/);
-    expect(invalidateDetail).toHaveBeenCalledWith({ id: signedNote.id });
+    expect(refetchDetail).toHaveBeenCalledTimes(1);
     expect(screen.getByLabelText("Follow-up")).toHaveValue("My draft follow-up");
     expect(screen.getByLabelText(/Amendment Reason/)).toHaveValue("My draft reason");
     expect(screen.getByRole("button", { name: "Save Amendment" })).toBeDisabled();
     expect(amend).toHaveBeenNthCalledWith(1, expect.objectContaining({
       expectedVersion: signedNote.version,
     }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry note refresh" }));
+    expect(screen.getByRole("button", { name: "Refreshing note..." })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Save Amendment" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Amend Note" })).toBeDisabled();
+    expect(refetchDetail).toHaveBeenCalledTimes(2);
+    expect(invalidateDetail).not.toHaveBeenCalled();
+    expect(invalidateList).not.toHaveBeenCalled();
+
+    finishRetry({
+      note: { ...signedNote, status: "amended", version: newerVersion, sections: newestSections },
+      versions: [],
+    });
+    expect(await screen.findByText(`v${newerVersion}`)).toBeVisible();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByLabelText("Follow-up")).toHaveValue("My draft follow-up");
+    expect(screen.getByLabelText(/Amendment Reason/)).toHaveValue("My draft reason");
+    expect(screen.getByRole("button", { name: "Save Amendment" })).toBeDisabled();
 
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.click(screen.getByRole("button", { name: "Amend Note" }));

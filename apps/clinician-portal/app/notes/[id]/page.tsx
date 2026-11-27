@@ -23,6 +23,19 @@ const archiveEventLabels: Record<NoteLifecycleEvent, string> = {
   unknown: "Unknown event",
 };
 
+function isUnavailableNoteError(error: {
+  data?: { code?: string; httpStatus?: number } | null;
+  meta?: Record<string, unknown>;
+} | null): boolean {
+  const code = error?.data?.code;
+  const response = error?.meta?.response;
+  const responseStatus = response instanceof Response ? response.status : undefined;
+  return code === "UNAUTHORIZED" || code === "FORBIDDEN" || code === "NOT_FOUND" ||
+    [error?.data?.httpStatus, responseStatus].some((status) =>
+      status === 401 || status === 403 || status === 404,
+    );
+}
+
 function formatDate(iso: string): string {
   try {
     return new Date(iso).toLocaleString();
@@ -74,6 +87,7 @@ function AmendmentForm({
   note,
   isPending,
   conflict,
+  refreshFailed,
   error,
   onCancel,
   onSave,
@@ -81,6 +95,7 @@ function AmendmentForm({
   note: ClinicalNote;
   isPending: boolean;
   conflict: boolean;
+  refreshFailed: boolean;
   error?: string;
   onCancel: () => void;
   onSave: (sections: NoteSection[], reason: string, expectedVersion: number) => void;
@@ -89,7 +104,8 @@ function AmendmentForm({
   const [baseVersion] = useState(note.version);
   const [reason, setReason] = useState("");
   const noteChanged = !isPending && note.version !== baseVersion;
-  const canSave = !isPending && !noteChanged && !conflict && reason.trim().length > 0;
+  const canSave = !isPending && !noteChanged && !conflict && !refreshFailed &&
+    reason.trim().length > 0;
 
   function updateSection(index: number, update: (section: NoteSection) => NoteSection) {
     setSections((current) =>
@@ -219,7 +235,7 @@ function NoteDetailContent({ noteId }: { noteId: string }) {
   const amendMutation = trpc.notes.amend.useMutation({
     onError: async (error) => {
       if (error.data?.code === "CONFLICT") {
-        await refreshNote();
+        await noteQuery.refetch();
       }
     },
     onSuccess: async () => {
@@ -232,7 +248,7 @@ function NoteDetailContent({ noteId }: { noteId: string }) {
     return <div style={{ padding: 24, color: "var(--text-muted)" }}>Loading note...</div>;
   }
 
-  if (noteQuery.isError || !noteQuery.data) {
+  if (!noteQuery.data || isUnavailableNoteError(noteQuery.error)) {
     return (
       <div style={{ padding: 24, color: "var(--critical)" }}>
         Failed to load note, or note not found.
@@ -247,10 +263,12 @@ function NoteDetailContent({ noteId }: { noteId: string }) {
   const showAmendment = isEditing && canManageNote && !isDraft;
   const isPending =
     signMutation.isPending || cosignMutation.isPending || amendMutation.isPending;
+  const refreshFailed = noteQuery.isError;
+  const noteActionDisabled = !canManageNote || isPending || refreshFailed;
   const mutationError = signMutation.error?.message ?? cosignMutation.error?.message;
 
   async function runAction(action: () => Promise<unknown>) {
-    if (!canManageNote || actionInFlight.current || isPending) return;
+    if (noteActionDisabled || actionInFlight.current) return;
     actionInFlight.current = true;
     try {
       await action();
@@ -303,6 +321,20 @@ function NoteDetailContent({ noteId }: { noteId: string }) {
           )}
         </p>
       </div>
+
+      {refreshFailed && (
+        <div className="detail-card" style={{ marginBottom: 16 }}>
+          <p role="status">Could not refresh the note. Retry to load the latest version.</p>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            disabled={noteQuery.isFetching}
+            onClick={() => void noteQuery.refetch()}
+          >
+            {noteQuery.isFetching ? "Refreshing note..." : "Retry note refresh"}
+          </button>
+        </div>
+      )}
 
       <div className="detail-card" style={{ marginBottom: 16 }}>
         <div className="detail-card-title">Note Metadata</div>
@@ -357,7 +389,7 @@ function NoteDetailContent({ noteId }: { noteId: string }) {
             <button
               className="btn btn-primary btn-sm"
               onClick={handleSign}
-              disabled={!canManageNote || isPending}
+              disabled={noteActionDisabled}
               aria-describedby={canManageNote ? undefined : "note-action-roles"}
             >
               {signMutation.isPending ? "Signing..." : "Sign Note"}
@@ -367,7 +399,7 @@ function NoteDetailContent({ noteId }: { noteId: string }) {
             <button
               className="btn btn-primary btn-sm"
               onClick={handleCosign}
-              disabled={!canManageNote || isPending || showAmendment}
+              disabled={noteActionDisabled || showAmendment}
               aria-describedby={canManageNote ? undefined : "note-action-roles"}
             >
               {cosignMutation.isPending ? "Cosigning..." : "Cosign Note"}
@@ -380,7 +412,7 @@ function NoteDetailContent({ noteId }: { noteId: string }) {
                 cosignMutation.reset();
                 setIsEditing(true);
               }}
-              disabled={!canManageNote || isPending || showAmendment}
+              disabled={noteActionDisabled || showAmendment}
               aria-describedby={canManageNote ? undefined : "note-action-roles"}
             >
               Amend Note
@@ -404,6 +436,7 @@ function NoteDetailContent({ noteId }: { noteId: string }) {
           note={note}
           isPending={amendMutation.isPending}
           conflict={amendMutation.error?.data?.code === "CONFLICT"}
+          refreshFailed={refreshFailed}
           error={amendMutation.error?.message}
           onCancel={() => {
             amendMutation.reset();
