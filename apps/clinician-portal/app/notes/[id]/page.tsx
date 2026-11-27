@@ -2,9 +2,26 @@
 
 import Link from "next/link";
 import { useParams } from "next/navigation";
+import { useRef, useState, type FormEvent } from "react";
+import {
+  ROLE_PERMISSIONS,
+  type ClinicalNote,
+  type NoteField,
+  type NoteLifecycleEvent,
+  type NoteSection,
+} from "@carebridge/shared-types";
+import { NoteFieldInput } from "@/components/note-field-input";
 import { trpc } from "@/lib/trpc";
 import { AuthGuard } from "@/lib/auth-guard";
 import { useAuth } from "@/lib/auth";
+
+const archiveEventLabels: Record<NoteLifecycleEvent, string> = {
+  draft: "Draft snapshot",
+  signed: "Before signing",
+  cosigned: "Before cosigning",
+  amended: "Before amendment",
+  unknown: "Unknown event",
+};
 
 function formatDate(iso: string): string {
   try {
@@ -13,20 +30,6 @@ function formatDate(iso: string): string {
     return iso;
   }
 }
-
-type NoteField = {
-  key: string;
-  label: string;
-  value: string | string[] | boolean | number | null;
-  field_type: string;
-};
-
-type NoteSection = {
-  key: string;
-  label: string;
-  fields: NoteField[];
-  free_text?: string;
-};
 
 function renderFieldValue(field: NoteField): string {
   const v = field.value;
@@ -67,10 +70,131 @@ function SectionView({ section }: { section: NoteSection }) {
   );
 }
 
-function NoteDetailContent() {
-  const params = useParams();
+function AmendmentForm({
+  note,
+  isPending,
+  error,
+  onCancel,
+  onSave,
+}: {
+  note: ClinicalNote;
+  isPending: boolean;
+  error?: string;
+  onCancel: () => void;
+  onSave: (sections: NoteSection[], reason: string) => void;
+}) {
+  const [sections, setSections] = useState(note.sections);
+  const [baseVersion] = useState(note.version);
+  const [reason, setReason] = useState("");
+  const noteChanged = !isPending && note.version !== baseVersion;
+
+  function updateSection(index: number, update: (section: NoteSection) => NoteSection) {
+    setSections((current) =>
+      current.map((section, sectionIndex) =>
+        sectionIndex === index ? update(section) : section,
+      ),
+    );
+  }
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (isPending || noteChanged || !reason.trim()) return;
+    onSave(sections, reason.trim());
+  }
+
+  return (
+    <form aria-labelledby="amend-note-heading" onSubmit={submit}>
+      <h2 id="amend-note-heading" className="detail-card-title">
+        Amend Current Note
+      </h2>
+      <fieldset disabled={isPending} style={{ border: 0, padding: 0, minWidth: 0 }}>
+        {sections.map((section, sectionIndex) => (
+          <section
+            key={section.key}
+            aria-label={section.label}
+            className="detail-card"
+            style={{ marginBottom: 16 }}
+          >
+            <h3 className="detail-card-title">{section.label}</h3>
+            {section.fields.map((field, fieldIndex) => (
+              <div
+                key={field.key}
+                className="detail-row"
+                style={{ flexDirection: "column", gap: 4 }}
+              >
+                <NoteFieldInput
+                  field={field}
+                  onChange={(value) =>
+                    updateSection(sectionIndex, (current) => ({
+                      ...current,
+                      fields: current.fields.map((entry, index) =>
+                        index === fieldIndex ? { ...entry, value } : entry,
+                      ),
+                    }))
+                  }
+                />
+              </div>
+            ))}
+            <label
+              className="detail-row detail-label"
+              style={{ flexDirection: "column", gap: 4 }}
+            >
+              Additional Notes
+              <textarea
+                className="search-input"
+                value={section.free_text ?? ""}
+                maxLength={50000}
+                onChange={(event) => {
+                  const freeText = event.target.value;
+                  updateSection(sectionIndex, (current) => ({ ...current, free_text: freeText }));
+                }}
+              />
+            </label>
+          </section>
+        ))}
+        <div className="detail-card" style={{ marginBottom: 16 }}>
+          <label
+            className="detail-row detail-label"
+            style={{ flexDirection: "column", gap: 4 }}
+          >
+            Amendment Reason (required)
+            <textarea
+              className="search-input"
+              value={reason}
+              required
+              maxLength={2000}
+              onChange={(event) => setReason(event.target.value)}
+            />
+          </label>
+          <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+            <button
+              type="submit"
+              className="btn btn-primary btn-sm"
+              disabled={noteChanged || !reason.trim()}
+            >
+              {isPending ? "Saving Amendment..." : "Save Amendment"}
+            </button>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={onCancel}>
+              Cancel
+            </button>
+          </div>
+          {(noteChanged || error) && (
+            <p role="alert" style={{ color: "var(--critical)", marginTop: 8 }}>
+              {noteChanged
+                ? "The note has a newer version. Cancel and reopen the amendment to use it."
+                : error}
+            </p>
+          )}
+        </div>
+      </fieldset>
+    </form>
+  );
+}
+
+function NoteDetailContent({ noteId }: { noteId: string }) {
   const { user } = useAuth();
-  const noteId = params.id as string;
+  const [isEditing, setIsEditing] = useState(false);
+  const actionInFlight = useRef(false);
 
   const utils = trpc.useUtils();
   const noteQuery = trpc.notes.getById.useQuery({ id: noteId });
@@ -79,9 +203,20 @@ function NoteDetailContent() {
     { enabled: !!noteQuery.data?.note.patient_id },
   );
 
-  const signMutation = trpc.notes.sign.useMutation({
+  async function refreshNote() {
+    const patientId = noteQuery.data?.note.patient_id;
+    await Promise.all([
+      utils.notes.getById.invalidate({ id: noteId }),
+      patientId ? utils.notes.getByPatient.invalidate({ patientId }) : undefined,
+    ]);
+  }
+
+  const signMutation = trpc.notes.sign.useMutation({ onSuccess: refreshNote });
+  const cosignMutation = trpc.notes.cosign.useMutation({ onSuccess: refreshNote });
+  const amendMutation = trpc.notes.amend.useMutation({
     onSuccess: async () => {
-      await utils.notes.getById.invalidate({ id: noteId });
+      await refreshNote();
+      setIsEditing(false);
     },
   });
 
@@ -99,17 +234,42 @@ function NoteDetailContent() {
 
   const { note, versions } = noteQuery.data;
   const patient = patientQuery.data;
-  const canSign = note.status === "draft" && !!user;
+  const canManageNote = !!user && ROLE_PERMISSIONS[user.role]?.includes("sign:notes");
+  const isDraft = note.status === "draft";
+  const showAmendment = isEditing && canManageNote && !isDraft;
+  const isPending =
+    signMutation.isPending || cosignMutation.isPending || amendMutation.isPending;
+  const mutationError = signMutation.error?.message ?? cosignMutation.error?.message;
+
+  async function runAction(action: () => Promise<unknown>) {
+    if (!canManageNote || actionInFlight.current || isPending) return;
+    actionInFlight.current = true;
+    try {
+      await action();
+    } catch {
+      // The mutation error is shown beside its controls.
+    } finally {
+      actionInFlight.current = false;
+    }
+  }
 
   function handleSign() {
-    if (!user) return;
+    if (actionInFlight.current) return;
     if (!confirm("Sign this note? Signed notes become part of the permanent record.")) {
       return;
     }
     // The gateway wrapper derives the signer from ctx.user.id on the server
     // side to prevent signature spoofing, so `signed_by` is no longer part
     // of the input. See fix(notes) in PR #372.
-    signMutation.mutate({ noteId });
+    void runAction(() => signMutation.mutateAsync({ noteId }));
+  }
+
+  function handleCosign() {
+    if (actionInFlight.current) return;
+    if (!confirm("Cosign this note? The cosignature becomes part of the permanent record.")) {
+      return;
+    }
+    void runAction(() => cosignMutation.mutateAsync({ noteId }));
   }
 
   return (
@@ -153,7 +313,7 @@ function NoteDetailContent() {
           </span>
         </div>
         <div className="detail-row">
-          <span className="detail-label">Version</span>
+          <span className="detail-label">Current Version</span>
           <span className="detail-value">v{note.version}</span>
         </div>
         <div className="detail-row">
@@ -175,52 +335,116 @@ function NoteDetailContent() {
             </span>
           </div>
         )}
-        <div style={{ marginTop: 12, display: "flex", gap: 8 }}>
-          {canSign && (
+        {note.cosigned_at && (
+          <div className="detail-row">
+            <span className="detail-label">Cosigned</span>
+            <span className="detail-value">
+              {formatDate(note.cosigned_at)}
+              {note.cosigned_by ? ` by ${note.cosigned_by}` : ""}
+            </span>
+          </div>
+        )}
+        <div style={{ marginTop: 12, display: "flex", flexWrap: "wrap", gap: 8 }}>
+          {isDraft && (
             <button
               className="btn btn-primary btn-sm"
               onClick={handleSign}
-              disabled={signMutation.isPending}
+              disabled={!canManageNote || isPending}
+              aria-describedby={canManageNote ? undefined : "note-action-roles"}
             >
               {signMutation.isPending ? "Signing..." : "Sign Note"}
             </button>
           )}
-          {signMutation.isError && (
-            <span style={{ color: "var(--critical)", fontSize: 12 }}>
-              {signMutation.error.message}
-            </span>
+          {note.status === "signed" && (
+            <button
+              className="btn btn-primary btn-sm"
+              onClick={handleCosign}
+              disabled={!canManageNote || isPending || showAmendment}
+              aria-describedby={canManageNote ? undefined : "note-action-roles"}
+            >
+              {cosignMutation.isPending ? "Cosigning..." : "Cosign Note"}
+            </button>
+          )}
+          {!isDraft && (
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                cosignMutation.reset();
+                setIsEditing(true);
+              }}
+              disabled={!canManageNote || isPending || showAmendment}
+              aria-describedby={canManageNote ? undefined : "note-action-roles"}
+            >
+              Amend Note
+            </button>
           )}
         </div>
+        {!canManageNote && (
+          <p id="note-action-roles" style={{ marginTop: 8, color: "var(--text-muted)", fontSize: 12 }}>
+            Signing, cosigning, and amending notes require a physician, specialist, or administrator.
+          </p>
+        )}
+        {mutationError && (
+          <p role="alert" style={{ color: "var(--critical)", fontSize: 12, marginTop: 8 }}>
+            {mutationError}
+          </p>
+        )}
       </div>
 
-      {(note.sections as NoteSection[]).map((section) => (
-        <SectionView key={section.key} section={section} />
-      ))}
+      {showAmendment ? (
+        <AmendmentForm
+          note={note}
+          isPending={amendMutation.isPending}
+          error={amendMutation.error?.message}
+          onCancel={() => {
+            amendMutation.reset();
+            setIsEditing(false);
+          }}
+          onSave={(sections, reason) => {
+            void runAction(() => amendMutation.mutateAsync({ noteId, sections, reason }));
+          }}
+        />
+      ) : (
+        <section aria-labelledby="current-note-heading">
+          <h2 id="current-note-heading" className="detail-card-title">Current Note</h2>
+          {note.sections.map((section) => (
+            <SectionView key={section.key} section={section} />
+          ))}
+        </section>
+      )}
 
       {versions.length > 0 && (
-        <div className="detail-card">
-          <div className="detail-card-title">Version History</div>
+        <section className="detail-card" aria-labelledby="version-history-heading">
+          <h2 id="version-history-heading" className="detail-card-title">Version History</h2>
           {versions.map((v) => (
-            <div
+            <details
               key={`${v.version}-${v.lifecycle_event}-${v.saved_at}`}
-              className="detail-row"
+              className="list-item"
             >
-              <span className="detail-label">v{v.version}</span>
-              <span className="detail-value">
-                {formatDate(v.saved_at)} — {v.saved_by}
-              </span>
-            </div>
+              <summary style={{ cursor: "pointer" }}>
+                Archived <span>v{v.version}</span> · {archiveEventLabels[v.lifecycle_event]}
+                <span className="detail-label">
+                  {" · "}{formatDate(v.saved_at)} · {v.saved_by}
+                </span>
+              </summary>
+              <div style={{ marginTop: 8 }}>
+                {v.sections.map((section) => (
+                  <SectionView key={section.key} section={section} />
+                ))}
+              </div>
+            </details>
           ))}
-        </div>
+        </section>
       )}
     </>
   );
 }
 
 export default function NoteDetailPage() {
+  const { id } = useParams<{ id: string }>();
   return (
     <AuthGuard>
-      <NoteDetailContent />
+      <NoteDetailContent key={id} noteId={id} />
     </AuthGuard>
   );
 }
