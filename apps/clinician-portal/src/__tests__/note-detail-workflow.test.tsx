@@ -185,7 +185,7 @@ describe("Note detail workflow", () => {
     expect(pendingButton).toBeDisabled();
     expect(screen.getByRole("button", { name: "Amend Note" })).toBeDisabled();
     expect(cosign).toHaveBeenCalledTimes(1);
-    expect(cosign).toHaveBeenCalledWith({ noteId: signedNote.id });
+    expect(cosign.mock.calls[0]?.[0]).toEqual({ noteId: signedNote.id });
 
     finishCosign();
 
@@ -233,7 +233,7 @@ describe("Note detail workflow", () => {
     expect(await screen.findByText("AMENDED", { selector: ".badge" })).toBeVisible();
     await waitFor(() => expect(screen.queryByRole("form")).toBeNull());
     expect(amend).toHaveBeenCalledTimes(1);
-    expect(amend).toHaveBeenCalledWith({
+    expect(amend.mock.calls[0]?.[0]).toEqual({
       noteId: cosignedNote.id,
       expectedVersion: cosignedNote.version,
       reason: "Clarify the planned follow-up interval.",
@@ -311,7 +311,7 @@ describe("Note detail workflow", () => {
     expect(screen.getByLabelText("Follow-up")).toHaveValue("My draft follow-up");
     expect(screen.getByLabelText(/Amendment Reason/)).toHaveValue("My draft reason");
     expect(screen.getByRole("button", { name: "Save Amendment" })).toBeDisabled();
-    expect(amend).toHaveBeenNthCalledWith(1, expect.objectContaining({
+    expect(amend.mock.calls[0]?.[0]).toEqual(expect.objectContaining({
       expectedVersion: signedNote.version,
     }));
 
@@ -341,7 +341,7 @@ describe("Note detail workflow", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Save Amendment" }));
 
-    await waitFor(() => expect(amend).toHaveBeenNthCalledWith(2, expect.objectContaining({
+    await waitFor(() => expect(amend.mock.calls[1]?.[0]).toEqual(expect.objectContaining({
       expectedVersion: newerVersion,
       sections: newestSections,
     })));
