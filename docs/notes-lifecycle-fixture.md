@@ -56,9 +56,9 @@ The root `pnpm test` also includes it. No portal, database or queue is started.
 1. Record a UTC run start before creating notes. In the author's browser select
    the synthetic patient and the `Progress` template. Enter the manifest's
    `baseline` values into `Assessment` and `Plan Changes`; leave `Interval Events`
-   unentered. Use `Save Draft` once. Record the returned note UUID. Do not
-   edit/resave the draft: that would
-   add an archive and increment its version, invalidating this case's counts.
+   and `Next Appointment` unentered. Use `Save Draft` once. Record the returned
+   note UUID. Do not edit/resave the draft: that would add an archive and
+   increment its version, invalidating this case's counts.
 2. Confirm draft v1 and one `Draft snapshot`. Use `Sign Note` and confirm the
    dialog. Record `signed_at` from the ordinary note response before continuing;
    confirm signed v1 and `Before signing` history.
@@ -66,18 +66,23 @@ The root `pnpm test` also includes it. No portal, database or queue is started.
    confirm. Record `cosigned_at` from the ordinary response. Confirm cosigned v1,
    the two distinct actors and `Before cosigning` history.
 4. In the author's browser open `Amend Note`, enter the manifest's canceled value
-   and reason, then `Cancel`. Reopen: both original markers must remain, with no
-   extra history or amendment event/audit. Enter the actual amendment value and
-   reason, then use `Save Amendment` once.
+   and reason, then `Cancel`. Require cosigned v1 with no extra history or
+   amendment event/audit. Reopen: both original markers must remain and the
+   reason must be empty. Enter the actual amendment Assessment value, populate
+   `Next Appointment` with the manifest's `browser.amend.newly_entered` marker,
+   enter the amendment reason, then use `Save Amendment` once.
 5. Reload through the ordinary application. Confirm amended v2, the new Assessment
-   marker, the untouched Plan Changes marker and unchanged signer/cosigner data.
+   marker, the new Next Appointment marker, the untouched Plan Changes marker
+   and unchanged signer/cosigner data.
    Expand every history entry, including the four entries sharing v1. Each must
    retain the original markers. Record the original and amended field `source`
    values through the normal note response: entered fields already have source
    `modified` in the new-note editor. Both archive markers retain that source;
    the untouched, unentered `Interval Events` remains null with `new_entry`.
-   The amended Assessment is `modified`, and every untouched field keeps its
-   captured provenance.
+   Every archive must retain null/`new_entry` for Next Appointment; the current
+   Next Appointment must have the new marker/`modified`. This is the positive
+   provenance transition witness. The amended Assessment is `modified`, and
+   every untouched field keeps its captured provenance.
 
 The portal has no ordinary carry-forward creation flow. Do not fabricate a
 `carried_forward` field in the database to claim browser coverage. Existing
@@ -89,13 +94,15 @@ is still needed for integrated carried-forward provenance acceptance.
 Use separate fresh notes with the same create/sign/cosign baseline; record each
 UUID separately. Never reuse the lifecycle note for these cases.
 
-- **Pending refresh/cancel:** an approved browser test controller must fail only
-  one ordinary note read after a conflict, then hold its retry. Keep editor A
+- **Pending refresh/cancel:** an approved browser test controller must fail the
+  logical ordinary note refresh after a conflict, then hold its manual retry.
+  The shared QueryClient uses `retry: 1`: fail both HTTP attempts of that initial
+  logical read with a transient error, preserving the cached note. Keep editor A
   open on cosigned v1; editor B commits one amendment. A submits its captured v1
-  and receives CONFLICT. Fail A's resulting `getById` refresh, then wait for the
-  mutation to settle. Require the refresh warning, retained draft/reason and
-  disabled saving. Click `Retry note refresh`, hold that read, click `Cancel`,
-  then release the read. The canceled editor must remain closed, the winner's
+  and receives CONFLICT. Fail both attempts of A's resulting `getById` refresh,
+  then wait for the mutation to settle. Require the refresh warning, retained
+  draft/reason and disabled saving. Click `Retry note refresh`, hold that read,
+  click `Cancel`, then release the read. The canceled editor must remain closed, the winner's
   v2 must appear, and no extra amendment/history may appear. Reopening must use
   the winner's content/version. This fixture provides no interception or failure
   hook; without a separately approved controller, mark this case **NOT RUN**.
@@ -104,8 +111,11 @@ UUID separately. Never reuse the lifecycle note for these cases.
   success and one CONFLICT; both submissions must carry `expectedVersion: 1`.
   Reload and compare the live text with the successful response. There must be
   only one v2 and one amendment archive/event/domain audit. A manually sequenced
-  run proves stale-editor rejection. Claim lock contention only when an approved
-  controller establishes overlapping in-flight requests; record that timing.
+  run proves stale-editor rejection. An approved controller can establish
+  overlapping in-flight submissions and one durable winner. That timing alone
+  cannot prove PostgreSQL row-lock contention: the transaction ends before event
+  enqueue and gateway audit finish. Claim actual database lock contention only
+  with separately approved database observation; otherwise mark it **NOT RUN**.
 
 A stale conflict is detected before archiving. It does not prove rollback after
 an archive succeeds and the live update fails. That observation remains a gate
@@ -141,8 +151,8 @@ final metadata, while the browser proves which text won.
 
 Encrypted section ciphertext is nondeterministic. Nonempty ciphertext and row
 counts cannot establish content or provenance: the browser/ordinary API must
-independently show decrypted current and archived values. No outbox row cannot
-establish successful enqueue. The approved Redis observer must separately record
+independently show decrypted current and archived values. An empty outbox does
+not establish successful enqueue. The approved Redis observer must separately record
 one each of `note.saved`, `note.signed`, `note.cosigned`, `note.amended`, correlated
 by the note resource ID. Check the cosigner/amender IDs and amendment reason,
 `previousVersion: 1`, `newVersion: 2`. Retain only types/counts/match booleans.

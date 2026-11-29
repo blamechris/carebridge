@@ -29,6 +29,12 @@
         "field_key": "plan_changes",
         "field_label": "Plan Changes"
       },
+      "newly_entered": {
+        "section_key": "plan",
+        "section_label": "Plan",
+        "field_key": "next_appointment",
+        "field_label": "Next Appointment"
+      },
       "unentered": {
         "section_key": "interval_history",
         "section_label": "Interval History",
@@ -40,6 +46,7 @@
   "baseline": {
     "edited": "CBQ-1367-ORIGINAL",
     "untouched": "CBQ-1367-UNTOUCHED",
+    "newly_entered": null,
     "unentered": null
   },
   "browser": {
@@ -49,6 +56,7 @@
     },
     "amend": {
       "edited": "CBQ-1367-AMENDED",
+      "newly_entered": "CBQ-1367-NEWLY-ENTERED",
       "reason": "Synthetic fixture amends the assessment marker."
     },
     "checks": [
@@ -110,6 +118,7 @@
       "cosigned_by": "cosigner",
       "edited_source": "modified",
       "untouched_source": "modified",
+      "newly_entered_source": "modified",
       "unentered_source": "new_entry"
     },
     "history": {
@@ -117,6 +126,7 @@
       "snapshot": "baseline",
       "edited_source": "modified",
       "untouched_source": "modified",
+      "newly_entered_source": "new_entry",
       "unentered_source": "new_entry"
     },
     "amendment_event": {

@@ -41,8 +41,9 @@ test("fixture targets only the synthetic seed case and role aliases", () => {
 test("field paths, visible labels, and baseline provenance match product source", () => {
   assertKeys(template, "type fields");
   assert.equal(template.type, "progress");
-  assertKeys(template.fields, "edited untouched unentered");
-  assertKeys(baseline, "edited untouched unentered");
+  assertKeys(template.fields, "edited untouched newly_entered unentered");
+  assertKeys(baseline, "edited untouched newly_entered unentered");
+  assert.equal(baseline.newly_entered, null);
   assert.equal(baseline.unentered, null);
 
   // Read the literal section and field entries without loading application modules.
@@ -70,7 +71,7 @@ test("field paths, visible labels, and baseline provenance match product source"
     assert.equal(field.field_label, section.textFields.get(field.field_key));
     paths.add([field.section_key, field.field_key].join("."));
   }
-  assert.equal(paths.size, 3, "edited, untouched, and unentered paths must be distinct");
+  assert.equal(paths.size, 4, "fixture field paths must be distinct");
 
   const updateField = creationSource.match(/^\s*function updateField\([\s\S]*?^  \}/m)?.[0];
   assert.ok(updateField, "could not find the creation form's updateField function");
@@ -78,6 +79,7 @@ test("field paths, visible labels, and baseline provenance match product source"
   assert.equal(enteredSource, "modified");
   assert.equal(expected.history.edited_source, enteredSource);
   assert.equal(expected.history.untouched_source, enteredSource);
+  assert.equal(expected.history.newly_entered_source, "new_entry");
   assert.equal(expected.history.unentered_source, "new_entry");
 });
 
@@ -97,11 +99,15 @@ test("the cancellation, save, and stale submissions use distinct synthetic input
   assert.equal(race.stale_submissions, 1);
   assert.equal(race.stale_code, "CONFLICT");
 
+  assertKeys(browser.cancel, "edited reason");
+  assertKeys(browser.amend, "edited newly_entered reason");
+  for (const attempt of attempts) {
+    assertKeys(attempt, "edited reason");
+  }
   const inputs = [browser.cancel, browser.amend, ...attempts];
-  const markers = [baseline.edited, baseline.untouched];
+  const markers = [baseline.edited, baseline.untouched, browser.amend.newly_entered];
   const reasons = new Set();
   for (const input of inputs) {
-    assertKeys(input, "edited reason");
     assert.equal(typeof input.reason, "string");
     assert.match(input.reason, /^Synthetic fixture [a-z ]{1,100}\.$/);
     assert.equal(input.reason.trim(), input.reason);
@@ -154,9 +160,13 @@ test("lifecycle, archival, and amendment metadata describe the same transition",
     cosigned_by: cosigned.actor,
     edited_source: "modified",
     untouched_source: history.untouched_source,
+    newly_entered_source: "modified",
     unentered_source: history.unentered_source,
   });
-  assertKeys(history, "version snapshot edited_source untouched_source unentered_source");
+  assertKeys(
+    history,
+    "version snapshot edited_source untouched_source newly_entered_source unentered_source",
+  );
   assert.equal(history.version, cosigned.version);
   assert.equal(history.snapshot, "baseline");
   assert.deepEqual(event, {
