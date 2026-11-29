@@ -65,8 +65,11 @@ The root `pnpm test` also includes it. No portal, database or queue is started.
 3. In the cosigner's separate sign-in open the same note, use `Cosign Note` and
    confirm. Record `cosigned_at` from the ordinary response. Confirm cosigned v1,
    the two distinct actors and `Before cosigning` history.
-4. In the author's browser open `Amend Note`, enter the manifest's canceled value
-   and reason, then `Cancel`. Require cosigned v1 with no extra history or
+4. Return to the author's browser and fully reload this note. Confirm cosigned
+   v1 with the recorded cosigner identity/timestamp before opening `Amend Note`;
+   another browser's mutation may leave this browser's cache at signed v1.
+   Enter the manifest's canceled value and reason, then `Cancel`. Require
+   cosigned v1 with no extra history or
    amendment event/audit. Reopen: both original markers must remain and the
    reason must be empty. Enter the actual amendment Assessment value, populate
    `Next Appointment` with the manifest's `browser.amend.newly_entered` marker,
@@ -93,6 +96,9 @@ is still needed for integrated carried-forward provenance acceptance.
 
 Use separate fresh notes with the same create/sign/cosign baseline; record each
 UUID separately. Never reuse the lifecycle note for these cases.
+Before opening each amendment editor, fully reload its note and confirm cosigned
+v1 and the cosigner metadata in that browser. Both stale editors must capture
+that same v1 baseline before either submits.
 
 - **Pending refresh/cancel:** an approved browser test controller must fail the
   logical ordinary note refresh after a conflict, then hold its manual retry.
