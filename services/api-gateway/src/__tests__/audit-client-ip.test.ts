@@ -121,13 +121,17 @@ vi.mock("@carebridge/clinical-notes", () => ({
         amendedBy: string,
         sections: unknown[],
         reason: string,
+        expectedVersion: number,
       ) => ({
-        id: noteId,
-        status: "amended",
-        version: 2,
-        sections,
-        _reason: reason,
-        _amendedBy: amendedBy,
+        note: {
+          id: noteId,
+          status: "amended",
+          version: expectedVersion + 1,
+          sections,
+          _reason: reason,
+          _amendedBy: amendedBy,
+        },
+        previous: { status: "signed", version: expectedVersion },
       }),
     ),
     getVersionHistory: vi.fn(async () => []),
@@ -204,6 +208,7 @@ describe("issue #885 — explicit audit_log rows carry ctx.clientIp", () => {
 
     await caller.amend({
       noteId: NOTE_ID,
+      expectedVersion: 1,
       sections: [
         {
           key: "subjective",

@@ -75,13 +75,22 @@ vi.mock("@carebridge/clinical-notes", () => ({
       cosigned_at: new Date().toISOString(),
       version: 1,
     })),
-    amendNote: vi.fn(async (noteId: string, amendedBy: string, sections: unknown[], reason: string) => ({
-      id: noteId,
-      status: "amended",
-      version: 2,
-      sections,
-      _reason: reason,
-      _amendedBy: amendedBy,
+    amendNote: vi.fn(async (
+      noteId: string,
+      amendedBy: string,
+      sections: unknown[],
+      reason: string,
+      expectedVersion: number,
+    ) => ({
+      note: {
+        id: noteId,
+        status: "amended",
+        version: expectedVersion + 1,
+        sections,
+        _reason: reason,
+        _amendedBy: amendedBy,
+      },
+      previous: { status: "signed", version: expectedVersion },
     })),
     getVersionHistory: vi.fn(async () => []),
     getNotesByPatient: vi.fn(),
@@ -290,6 +299,7 @@ describe("clinicalNotesRbacRouter.amend — role enforcement", () => {
 
   const amendInput = {
     noteId: NOTE_ID,
+    expectedVersion: 1,
     sections: [sampleSection],
     reason: "Dose was miscoded on signing — correcting to 5mg.",
   };
@@ -321,6 +331,7 @@ describe("clinicalNotesRbacRouter.amend — role enforcement", () => {
       physician.id,
       amendInput.sections,
       amendInput.reason,
+      amendInput.expectedVersion,
     );
   });
 

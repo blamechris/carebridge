@@ -123,14 +123,16 @@ export const clinicalNotesRouter = t.router({
     .mutation(async ({ input, ctx }) => {
       const actor = getActorId(ctx, "amend");
       try {
-        return await noteService.amendNote(
+        const { note } = await noteService.amendNote(
           input.noteId,
           actor,
           input.sections,
           input.reason,
+          input.expectedVersion,
         );
+        return note;
       } catch (err) {
-        if (err instanceof NoteStateError) {
+        if (err instanceof NoteStateError || err instanceof NoteConflictError) {
           throw new TRPCError({ code: "CONFLICT", message: err.message });
         }
         throw err;
