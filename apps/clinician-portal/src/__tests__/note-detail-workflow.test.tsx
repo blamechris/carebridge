@@ -196,7 +196,13 @@ describe("Note detail workflow", () => {
     expect(invalidateList).toHaveBeenCalledWith({ patientId: signedNote.patient_id });
   });
 
-  it("preserves section data and shows the amended live note and original archive separately", async () => {
+  it.each([
+    { field: "Follow-up", key: "follow_up", previousValue: "Original follow-up plan", newValue: "Updated follow-up plan" },
+    { field: "Disposition", key: "disposition", previousValue: "Home", newValue: "Observation" },
+  ])("updates $field provenance while preserving the original note archive", async ({
+    field, key, previousValue, newValue,
+  }) => {
+    const originalSnapshot = structuredClone(originalSections);
     detail = { note: cosignedNote, versions: [] };
     amend.mockImplementationOnce(async ({ sections }) => {
       detail = {
@@ -224,10 +230,8 @@ describe("Note detail workflow", () => {
     fireEvent.change(reason, { target: { value: "   " } });
     expect(save).toBeDisabled();
 
-    fireEvent.change(form.getByLabelText("Follow-up"), {
-      target: { value: "Updated follow-up plan" },
-    });
-    fireEvent.change(reason, { target: { value: "  Clarify the planned follow-up interval.  " } });
+    fireEvent.change(form.getByLabelText(field), { target: { value: newValue } });
+    fireEvent.change(reason, { target: { value: "  Correct the care plan.  " } });
     fireEvent.click(save);
 
     expect(await screen.findByText("AMENDED", { selector: ".badge" })).toBeVisible();
@@ -236,29 +240,29 @@ describe("Note detail workflow", () => {
     expect(amend.mock.calls[0]?.[0]).toEqual({
       noteId: cosignedNote.id,
       expectedVersion: cosignedNote.version,
-      reason: "Clarify the planned follow-up interval.",
-      sections: [{
-        ...originalSections[0],
-        fields: [
-          { ...originalSections[0].fields[0], value: "Updated follow-up plan" },
-          originalSections[0].fields[1],
-        ],
-      }],
+      reason: "Correct the care plan.",
+      sections: originalSnapshot.map((section) => ({
+        ...section,
+        fields: section.fields.map((entry) =>
+          entry.key === key ? { ...entry, value: newValue, source: "modified" } : entry,
+        ),
+      })),
     });
+    expect(originalSections).toEqual(originalSnapshot);
     expect(invalidateDetail).toHaveBeenCalledWith({ id: cosignedNote.id });
     expect(screen.getByText("v2")).toBeVisible();
     const current = within(screen.getByRole("region", { name: "Current Note" }));
-    expect(current.getByText("Updated follow-up plan")).toBeVisible();
-    expect(current.queryByText("Original follow-up plan")).toBeNull();
+    expect(current.getByText(newValue)).toBeVisible();
+    expect(current.queryByText(previousValue)).toBeNull();
 
     const history = within(screen.getByRole("region", { name: "Version History" }));
     const archiveSummary = history.getByText("Before amendment", { selector: "summary", exact: false });
     expect(within(archiveSummary).getByText("v1")).toBeVisible();
-    expect(history.getByText("Original follow-up plan")).not.toBeVisible();
+    expect(history.getByText(previousValue)).not.toBeVisible();
     fireEvent.click(archiveSummary);
-    expect(history.getByText("Original follow-up plan")).toBeVisible();
+    expect(history.getByText(previousValue)).toBeVisible();
     expect(history.getByText("Original additional notes")).toBeVisible();
-    expect(history.queryByText("Updated follow-up plan")).toBeNull();
+    expect(history.queryByText(newValue)).toBeNull();
   });
 
   it("shows amendment failures and keeps the form available for correction or retry", async () => {

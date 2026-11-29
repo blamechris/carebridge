@@ -147,7 +147,7 @@ function AmendmentForm({
                     updateSection(sectionIndex, (current) => ({
                       ...current,
                       fields: current.fields.map((entry, index) =>
-                        index === fieldIndex ? { ...entry, value } : entry,
+                        index === fieldIndex ? { ...entry, value, source: "modified" } : entry,
                       ),
                     }))
                   }
