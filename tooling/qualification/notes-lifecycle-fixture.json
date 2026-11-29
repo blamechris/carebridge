@@ -1,0 +1,154 @@
+{
+  "issue": 1367,
+  "patient": {
+    "seed": "dvt",
+    "mrn": "MCH-2026-0042"
+  },
+  "actors": {
+    "author": {
+      "role": "physician",
+      "assignment": "attending"
+    },
+    "cosigner": {
+      "role": "specialist",
+      "assignment": "consulting"
+    }
+  },
+  "template": {
+    "type": "progress",
+    "fields": {
+      "edited": {
+        "section_key": "current_status",
+        "section_label": "Current Status",
+        "field_key": "assessment",
+        "field_label": "Assessment"
+      },
+      "untouched": {
+        "section_key": "plan",
+        "section_label": "Plan",
+        "field_key": "plan_changes",
+        "field_label": "Plan Changes"
+      },
+      "unentered": {
+        "section_key": "interval_history",
+        "section_label": "Interval History",
+        "field_key": "interval_events",
+        "field_label": "Interval Events"
+      }
+    }
+  },
+  "baseline": {
+    "edited": "CBQ-1367-ORIGINAL",
+    "untouched": "CBQ-1367-UNTOUCHED",
+    "unentered": null
+  },
+  "browser": {
+    "cancel": {
+      "edited": "CBQ-1367-CANCELED",
+      "reason": "Synthetic fixture discards the assessment marker."
+    },
+    "amend": {
+      "edited": "CBQ-1367-AMENDED",
+      "reason": "Synthetic fixture amends the assessment marker."
+    },
+    "checks": [
+      "cancel_returns_to_cosigned_v1",
+      "reopen_shows_baseline_and_empty_reason",
+      "reload_after_save_shows_amended_v2"
+    ]
+  },
+  "race": {
+    "actor": "author",
+    "expected_version": 1,
+    "attempts": [
+      {
+        "edited": "CBQ-1367-RACE-ORCHID",
+        "reason": "Synthetic fixture submits the orchid marker."
+      },
+      {
+        "edited": "CBQ-1367-RACE-CEDAR",
+        "reason": "Synthetic fixture submits the cedar marker."
+      }
+    ],
+    "successful_submissions": 1,
+    "stale_submissions": 1,
+    "stale_code": "CONFLICT"
+  },
+  "expected": {
+    "lifecycle": [
+      {
+        "status": "draft",
+        "version": 1,
+        "actor": "author",
+        "outbox_event": "note.saved",
+        "history_label": "Draft snapshot"
+      },
+      {
+        "status": "signed",
+        "version": 1,
+        "actor": "author",
+        "outbox_event": "note.signed",
+        "history_label": "Before signing"
+      },
+      {
+        "status": "cosigned",
+        "version": 1,
+        "actor": "cosigner",
+        "outbox_event": "note.cosigned",
+        "history_label": "Before cosigning"
+      },
+      {
+        "status": "amended",
+        "version": 2,
+        "actor": "author",
+        "outbox_event": "note.amended",
+        "history_label": "Before amendment"
+      }
+    ],
+    "current": {
+      "signed_by": "author",
+      "cosigned_by": "cosigner",
+      "edited_source": "modified",
+      "untouched_source": "modified",
+      "unentered_source": "new_entry"
+    },
+    "history": {
+      "version": 1,
+      "snapshot": "baseline",
+      "edited_source": "modified",
+      "untouched_source": "modified",
+      "unentered_source": "new_entry"
+    },
+    "amendment_event": {
+      "amendedBy": "author",
+      "reason_from": "successful_submission",
+      "previousVersion": 1,
+      "newVersion": 2
+    },
+    "audit": {
+      "cosign": {
+        "procedure_name": "clinicalNotes.cosign",
+        "actor": "cosigner",
+        "details": {
+          "cosigned_by": "cosigner"
+        }
+      },
+      "amend": {
+        "procedure_name": "clinicalNotes.amend",
+        "actor": "author",
+        "details": {
+          "amended_by": "author",
+          "reason_from": "successful_submission",
+          "old_status": "cosigned",
+          "new_status": "amended",
+          "previous_version": 1,
+          "new_version": 2
+        }
+      }
+    }
+  },
+  "coverage_gaps": {
+    "carried_forward": "no_portal_creation_path",
+    "rollback_after_archive": "requires_separately_approved_disposable_postgresql_qualification"
+  }
+}
