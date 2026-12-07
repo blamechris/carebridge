@@ -14,7 +14,7 @@ pnpm --filter @carebridge/medical-logic run check:education-urls
 ```
 
 The script sends live HTTP requests to the curated URLs and prints totals
-and a failure table to the terminal. It exits `1` if any URL fails. The probe
+and any failure tables to the terminal. It exits `1` if any URL fails. The probe
 uses static source tables and needs no running CareBridge services, real
 patient records, or provider credentials. GitHub issue writes happen in the
 Actions workflow. [Package script](../packages/medical-logic/package.json) ·
@@ -28,11 +28,15 @@ starts with `HEAD`. The checker follows redirects and uses the final response
 status. A `405` from `HEAD` is the sole trigger for a `GET` retry. Each attempt
 has its own 10-second timeout. [Education tables](../packages/medical-logic/src/patient-education.ts)
 
+The report lists `404` and `410` responses under **URLs reported missing**.
+It lists other failures under **URLs that could not be verified**. Both
+sections contribute to the Failed total.
+
 | Result | Meaning for the check |
 | --- | --- |
 | `2xx` | The request passed. |
 | `403` | The request was denied and failed the check. |
-| `404` | The request returned “not found” and failed the check. |
+| `404` or `410` | The server reported the resource missing or gone. |
 | No HTTP status | The request timed out or failed before a response. Read the reported reason. |
 | Other final HTTP status | The request failed the check. A `405` from the `GET` retry also fails. |
 
@@ -62,7 +66,7 @@ writes, use the local command.
 2. Record the URL, checked commit SHA, run link or local execution, UTC time,
    request method, final HTTP status or absence of one, and reported reason.
    Keep observations from different runs tied to their respective commits.
-3. For a `404`, compare the checked URL with the current curated entry and
+3. For a `404` or `410`, compare the checked URL with the current curated entry and
    verify the publisher's URL before proposing a correction. For a `403`,
    record the denial. If you check in a browser, record what the browser
    displayed and when as a separate observation. A `403` alone cannot establish
