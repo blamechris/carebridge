@@ -113,15 +113,27 @@ that same v1 baseline before either submits.
   the winner's content/version. This fixture provides no interception or failure
   hook; without a separately approved controller, mark this case **NOT RUN**.
 - **Two stale v1 submissions:** open two isolated author editors before either
-  saves, enter the two manifest race values/reasons and submit both. Require one
-  success and one CONFLICT; both submissions must carry `expectedVersion: 1`.
-  Reload and compare the live text with the successful response. There must be
-  only one v2 and one amendment archive/event/domain audit. A manually sequenced
-  run proves stale-editor rejection. An approved controller can establish
-  overlapping in-flight submissions and one durable winner. That timing alone
-  cannot prove PostgreSQL row-lock contention: the transaction ends before event
-  enqueue and gateway audit finish. Claim actual database lock contention only
-  with separately approved database observation; otherwise mark it **NOT RUN**.
+  saves and enter the two manifest race values/reasons. For a manual run, keep
+  both browser windows visible side by side from the v1 baseline through both
+  submissions. Returning to a backgrounded editor can trigger a refresh. An
+  already approved browser controller can also preserve the opportunity for both
+  editors to submit their captured v1.
+
+  If the losing editor's v1 request never reaches the server, mark stale-server
+  rejection **NOT RUN** and repeat with a fresh synthetic note. An early refresh
+  to v2 can disable Save before that editor sends its request. Require two
+  actual amendment requests carrying `expectedVersion: 1`, one success and one
+  server `CONFLICT`. Reload and compare the live text with the successful response.
+  Require one durable v2 winner, one amendment archive, one amendment event, and
+  one domain audit entry.
+
+  Run only in the separately approved disposable environment. Any request
+  interception or database observation needs separate approval for that scope.
+  A manual run can establish stale-editor rejection. An approved controller can
+  establish overlapping submissions, but timing alone cannot prove PostgreSQL
+  row-lock contention because the transaction ends before event enqueue and
+  gateway audit finish. Mark lock contention **NOT RUN** unless separately
+  approved database observation establishes it.
 
 A stale conflict is detected before archiving. It does not prove rollback after
 an archive succeeds and the live update fails. That observation remains a gate

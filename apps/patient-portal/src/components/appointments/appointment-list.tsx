@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useId, useRef, useState, type KeyboardEvent } from "react";
 import { appointmentTypeLabel } from "./prep-instructions";
 import { btnRowSmall } from "./styles";
 
@@ -76,10 +76,40 @@ const tabBtn = (active: boolean): React.CSSProperties => ({
   fontSize: "0.85rem",
 });
 
+const APPOINTMENT_TABS = ["upcoming", "past"] as const;
+type AppointmentTab = (typeof APPOINTMENT_TABS)[number];
+
 export function AppointmentList({
   appointments, providerMap, onCancel, onReschedule, onViewDetail,
 }: AppointmentListProps) {
-  const [tab, setTab] = useState<"upcoming" | "past">("upcoming");
+  const [tab, setTab] = useState<AppointmentTab>("upcoming");
+  const tabGroupId = useId();
+  const upcomingTab = useRef<HTMLButtonElement>(null);
+  const pastTab = useRef<HTMLButtonElement>(null);
+
+  function handleTabKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+
+    let nextTab: AppointmentTab;
+    switch (event.key) {
+      case "ArrowLeft":
+      case "ArrowRight":
+        nextTab = tab === "upcoming" ? "past" : "upcoming";
+        break;
+      case "Home":
+        nextTab = "upcoming";
+        break;
+      case "End":
+        nextTab = "past";
+        break;
+      default:
+        return;
+    }
+
+    event.preventDefault();
+    setTab(nextTab);
+    (nextTab === "upcoming" ? upcomingTab : pastTab).current?.focus();
+  }
 
   const upcoming = appointments.filter(isUpcoming)
     .sort((a, b) => a.start_time.localeCompare(b.start_time));
@@ -89,49 +119,79 @@ export function AppointmentList({
 
   return (
     <div>
-      <div role="tablist" aria-label="Appointments" style={{ display: "flex", gap: 8, marginBottom: 16 }}>
-        <button role="tab" aria-selected={tab === "upcoming"} onClick={() => setTab("upcoming")} style={tabBtn(tab === "upcoming")}>
-          Upcoming ({upcoming.length})
-        </button>
-        <button role="tab" aria-selected={tab === "past"} onClick={() => setTab("past")} style={tabBtn(tab === "past")}>
-          Past ({past.length})
-        </button>
+      <div
+        role="tablist"
+        aria-label="Appointments"
+        onKeyDown={handleTabKeyDown}
+        style={{ display: "flex", gap: 8, marginBottom: 16 }}
+      >
+        {APPOINTMENT_TABS.map((view) => (
+          <button
+            key={view}
+            ref={view === "upcoming" ? upcomingTab : pastTab}
+            id={`${tabGroupId}-${view}-tab`}
+            type="button"
+            role="tab"
+            aria-selected={tab === view}
+            aria-controls={`${tabGroupId}-${view}-panel`}
+            tabIndex={tab === view ? 0 : -1}
+            onClick={() => setTab(view)}
+            style={tabBtn(tab === view)}
+          >
+            {view === "upcoming" ? `Upcoming (${upcoming.length})` : `Past (${past.length})`}
+          </button>
+        ))}
       </div>
 
-      {rows.length === 0 && (
-        <p style={{ color: "#999", fontSize: "0.9rem" }}>
-          {tab === "upcoming" ? "No upcoming appointments." : "No past appointments."}
-        </p>
-      )}
-
-      {rows.map((row) => {
-        const badge = STATUS_BADGE[row.status] ?? { label: row.status, color: "#999" };
-        const showActions = tab === "upcoming";
-        return (
-          <div key={row.id} data-testid={`appointment-row-${row.id}`} style={rowStyle}>
-            <div>
-              <div style={{ fontWeight: 600, fontSize: "0.9rem" }}>{formatDateTime(row.start_time)}</div>
-              <div style={{ fontSize: "0.75rem", color: "#999" }}>{appointmentTypeLabel(row.appointment_type)}</div>
-            </div>
-            <div style={{ fontSize: "0.9rem" }}>{providerMap[row.provider_id] ?? "Provider"}</div>
-            <div style={{ fontSize: "0.85rem", color: "#bbb" }}>{locationLabel(row)}</div>
-            <div>
-              <span style={{ display: "inline-block", padding: "2px 8px", borderRadius: 10, backgroundColor: `${badge.color}20`, color: badge.color, fontSize: "0.75rem" }}>
-                {badge.label}
-              </span>
-            </div>
-            <div style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
-              <button onClick={() => onViewDetail(row.id)} style={btnRowSmall}>View details</button>
-              {showActions && (
-                <>
-                  <button onClick={() => onReschedule(row.id)} style={btnRowSmall}>Reschedule</button>
-                  <button onClick={() => onCancel(row.id)} style={{ ...btnRowSmall, borderColor: "#7f1d1d", color: "#fca5a5" }}>Cancel</button>
-                </>
+      {APPOINTMENT_TABS.map((view) => (
+        <div
+          key={view}
+          id={`${tabGroupId}-${view}-panel`}
+          role="tabpanel"
+          aria-labelledby={`${tabGroupId}-${view}-tab`}
+          hidden={tab !== view}
+          tabIndex={0}
+        >
+          {tab === view && (
+            <>
+              {rows.length === 0 && (
+                <p style={{ color: "#999", fontSize: "0.9rem" }}>
+                  {tab === "upcoming" ? "No upcoming appointments." : "No past appointments."}
+                </p>
               )}
-            </div>
-          </div>
-        );
-      })}
+
+              {rows.map((row) => {
+                const badge = STATUS_BADGE[row.status] ?? { label: row.status, color: "#999" };
+                const showActions = tab === "upcoming";
+                return (
+                  <div key={row.id} data-testid={`appointment-row-${row.id}`} style={rowStyle}>
+                    <div>
+                      <div style={{ fontWeight: 600, fontSize: "0.9rem" }}>{formatDateTime(row.start_time)}</div>
+                      <div style={{ fontSize: "0.75rem", color: "#999" }}>{appointmentTypeLabel(row.appointment_type)}</div>
+                    </div>
+                    <div style={{ fontSize: "0.9rem" }}>{providerMap[row.provider_id] ?? "Provider"}</div>
+                    <div style={{ fontSize: "0.85rem", color: "#bbb" }}>{locationLabel(row)}</div>
+                    <div>
+                      <span style={{ display: "inline-block", padding: "2px 8px", borderRadius: 10, backgroundColor: `${badge.color}20`, color: badge.color, fontSize: "0.75rem" }}>
+                        {badge.label}
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
+                      <button onClick={() => onViewDetail(row.id)} style={btnRowSmall}>View details</button>
+                      {showActions && (
+                        <>
+                          <button onClick={() => onReschedule(row.id)} style={btnRowSmall}>Reschedule</button>
+                          <button onClick={() => onCancel(row.id)} style={{ ...btnRowSmall, borderColor: "#7f1d1d", color: "#fca5a5" }}>Cancel</button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </>
+          )}
+        </div>
+      ))}
     </div>
   );
 }
