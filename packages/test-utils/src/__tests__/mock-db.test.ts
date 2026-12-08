@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import { createMockDb } from "../mock-db.js";
 
 describe("createMockDb", () => {
@@ -138,6 +138,19 @@ describe("createMockDb", () => {
       const chain = db.select().from({}).where({});
       const result = await Promise.resolve(chain);
       expect(result).toEqual([{ id: "1" }]);
+    });
+
+    it("consumes the next queued result when a chain ends in .catch()", async () => {
+      const firstRows = [{ id: "first" }];
+      const secondRows = [{ id: "second" }];
+      const db = createMockDb().willSelect(firstRows).willSelect(secondRows);
+      const onRejected = vi.fn();
+
+      const first = await db.select().from({}).where({}).catch(onRejected);
+
+      expect(first).toEqual(firstRows);
+      expect(onRejected).not.toHaveBeenCalled();
+      expect(await db.select().from({})).toEqual(secondRows);
     });
 
     it("supports .execute() as an explicit terminator", async () => {
