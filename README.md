@@ -68,7 +68,7 @@ the quick-start baseline; customer-managed topologies are not yet qualified.
 ### Prerequisites
 
 - [Node.js](https://nodejs.org) 20+
-- [pnpm](https://pnpm.io) 9+ (`npm install -g pnpm`)
+- [pnpm](https://pnpm.io) 9.15.4 (`npm install -g pnpm@9.15.4`)
 - [Docker](https://docker.com) and Docker Compose
 
 ### Setup
@@ -452,7 +452,7 @@ see [CONTRIBUTING.md](CONTRIBUTING.md).
 ```bash
 pnpm dev             # Start all services + apps (persistent, hot reload)
 pnpm build           # Build all packages, services, apps
-pnpm test            # Vitest across all workspaces
+pnpm test            # Root Node checks, then workspace tests
 pnpm typecheck       # TypeScript type checking across all packages
 pnpm lint            # ESLint across all packages
 
@@ -461,6 +461,15 @@ pnpm db:migrate      # Apply pending migrations
 pnpm db:seed         # Re-seed development data
 
 pnpm clean           # Remove all dist/ directories
+```
+
+The root Node stage includes the operator-command checks. After
+[installing the workspace dependencies](#setup) with the pinned pnpm version,
+run those checks on their own from the repository root. They use temporary
+fixtures and run without the app, PostgreSQL, or Redis.
+
+```bash
+node --test scripts/operator-commands.test.mjs
 ```
 
 ### Build Pipeline

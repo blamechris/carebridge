@@ -135,19 +135,30 @@ export function formatReport(report: Report): string {
   lines.push(`- Total URLs checked: **${report.total}**`);
   lines.push(`- Passed: **${report.passed}**`);
   lines.push(`- Failed: **${report.failed.length}**`);
-  lines.push("");
   if (report.failed.length === 0) {
-    lines.push(`All curated patient-education URLs responded with 2xx.`);
+    lines.push("", "All curated patient-education URLs responded with 2xx.");
     return lines.join("\n");
   }
-  lines.push(`## Broken URLs`);
-  lines.push("");
-  lines.push(`| URL | Status | Method | Reason |`);
-  lines.push(`| --- | --- | --- | --- |`);
-  for (const f of report.failed) {
-    const status = f.status === null ? "—" : String(f.status);
-    const reason = (f.reason ?? "").replace(/\|/g, "\\|");
-    lines.push(`| ${f.url} | ${status} | ${f.method} | ${reason} |`);
+
+  const missing: UrlCheckResult[] = [];
+  const unverified: UrlCheckResult[] = [];
+  for (const failure of report.failed) {
+    const group = failure.status === 404 || failure.status === 410 ? missing : unverified;
+    group.push(failure);
+  }
+
+  const sections = [
+    { title: "URLs reported missing", failures: missing },
+    { title: "URLs that could not be verified", failures: unverified },
+  ];
+  for (const { title, failures } of sections) {
+    if (failures.length === 0) continue;
+    lines.push("", `## ${title}`, "", "| URL | Status | Method | Reason |", "| --- | --- | --- | --- |");
+    for (const failure of failures) {
+      const status = failure.status === null ? "—" : String(failure.status);
+      const reason = (failure.reason ?? "").replace(/\|/g, "\\|");
+      lines.push(`| ${failure.url} | ${status} | ${failure.method} | ${reason} |`);
+    }
   }
   return lines.join("\n");
 }
