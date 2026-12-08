@@ -142,28 +142,19 @@ function createChainProxy(
     proxy[name] = chainMethod(name);
   }
 
-  // Make the proxy thenable so `await proxy` resolves to the next queued
-  // result for this operation. This lets prod code await mid-chain or at the
-  // very end without the test caring.
+  // Each execution takes the next queued result, whether the chain is
+  // awaited or ends explicitly in `.catch()` or `.execute()`.
+  const execute = () => Promise.resolve(resultsQueue.shift());
+
   proxy.then = (
     onFulfilled?: (value: unknown) => unknown,
     onRejected?: (reason: unknown) => unknown,
-  ) => {
-    const next = resultsQueue.length > 0 ? resultsQueue.shift() : undefined;
-    return Promise.resolve(next).then(onFulfilled, onRejected);
-  };
+  ) => execute().then(onFulfilled, onRejected);
 
-  // Unused by current tests but keeps the object duck-typed as a Drizzle
-  // builder for libraries that probe for `.catch`.
-  proxy.catch = (onRejected?: (reason: unknown) => unknown) => {
-    return Promise.resolve(undefined).catch(onRejected);
-  };
+  proxy.catch = (onRejected?: (reason: unknown) => unknown) =>
+    execute().catch(onRejected);
 
-  // Some Drizzle code paths call `.execute()` explicitly.
-  proxy.execute = () => {
-    const next = resultsQueue.length > 0 ? resultsQueue.shift() : undefined;
-    return Promise.resolve(next);
-  };
+  proxy.execute = execute;
 
   return proxy;
 }
