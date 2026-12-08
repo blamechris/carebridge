@@ -452,7 +452,7 @@ see [CONTRIBUTING.md](CONTRIBUTING.md).
 ```bash
 pnpm dev             # Start all services + apps (persistent, hot reload)
 pnpm build           # Build all packages, services, apps
-pnpm test            # Vitest across all workspaces
+pnpm test            # Operator-command checks, then workspace tests
 pnpm typecheck       # TypeScript type checking across all packages
 pnpm lint            # ESLint across all packages
 
@@ -461,6 +461,13 @@ pnpm db:migrate      # Apply pending migrations
 pnpm db:seed         # Re-seed development data
 
 pnpm clean           # Remove all dist/ directories
+```
+
+Run the operator-command checks on their own from the repository root. They use
+temporary fixtures and do not need the app, PostgreSQL, or Redis running.
+
+```bash
+node --test scripts/operator-commands.test.mjs
 ```
 
 ### Build Pipeline
