@@ -118,7 +118,10 @@ export function BookAppointmentModal({ careTeam, onLoadSlots, onConfirm, onClose
                   <label key={p.provider_id} style={radioLabel(providerId === p.provider_id)}>
                     <input type="radio" tabIndex={0} name="provider" value={p.provider_id}
                       checked={providerId === p.provider_id}
-                      onChange={() => setProviderId(p.provider_id)} />
+                      onChange={() => {
+                        setProviderId(p.provider_id);
+                        setSelectedSlot(null);
+                      }} />
                     <span>
                       <span style={{ fontWeight: 600 }}>{p.name}</span>
                       {p.specialty && <span style={{ color: "#999", marginLeft: 8, fontSize: "0.85rem" }}>{p.specialty}</span>}
