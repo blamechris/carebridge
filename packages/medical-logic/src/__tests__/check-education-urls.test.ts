@@ -72,15 +72,15 @@ describe("checkUrl 405 → GET fallback", () => {
     expect(result.method).toBe("GET");
   });
 
-  it("does not retry on a non-405 HEAD failure", async () => {
+  it.each([403, 404])("does not retry a HEAD %i response", async (status) => {
     let calls = 0;
     const stub = (async () => {
       calls += 1;
-      return new Response(null, { status: 404 });
+      return new Response(null, { status });
     }) as unknown as typeof fetch;
-    const result = await checkUrl("https://example.test/gone", stub);
+    const result = await checkUrl("https://example.test/resource", stub);
     expect(result.ok).toBe(false);
-    expect(result.status).toBe(404);
+    expect(result.status).toBe(status);
     expect(result.method).toBe("HEAD");
     expect(calls).toBe(1);
   });
@@ -122,27 +122,38 @@ describe("formatReport", () => {
     expect(md).toMatch(/All curated patient-education URLs/);
   });
 
-  it("renders failures as a markdown table", () => {
-    const failed: UrlCheckResult[] = [
-      {
-        url: "https://medlineplus.gov/bad.html",
-        ok: false,
-        status: 404,
-        reason: "HTTP 404",
-        method: "HEAD",
-      },
-      {
-        url: "https://www.cdc.gov/missing",
-        ok: false,
-        status: null,
-        reason: "fetch failed",
-        method: "GET",
-      },
-    ];
-    const md = formatReport({ total: 7, passed: 5, failed });
-    expect(md).toMatch(/\| URL \| Status \| Method \| Reason \|/);
-    expect(md).toMatch(/medlineplus\.gov\/bad\.html.*404.*HEAD.*HTTP 404/);
-    expect(md).toMatch(/cdc\.gov\/missing.*—.*GET.*fetch failed/);
+  it("reports missing URLs separately from unverified probes", () => {
+    const failed: UrlCheckResult[] = ([
+      { path: "denied", status: 403, reason: "HTTP 403", method: "HEAD" },
+      { path: "missing", status: 404, reason: "HTTP 404", method: "HEAD" },
+      { path: "gone", status: 410, reason: "HTTP 410", method: "GET" },
+      { path: "unreachable", status: null, reason: "fetch failed", method: "HEAD" },
+    ] as const).map(({ path, ...result }) => ({
+      ...result,
+      url: `https://example.test/${path}`,
+      ok: false,
+    }));
+    const [summary, missing, unverified] = formatReport({ total: 7, passed: 3, failed }).split("\n## ");
+    expect(summary).toContain("- Failed: **4**");
+    expect(missing).toMatch(/^URLs reported missing\n/);
+    expect(missing).toContain("| https://example.test/missing | 404 | HEAD | HTTP 404 |");
+    expect(missing).toContain("| https://example.test/gone | 410 | GET | HTTP 410 |");
+    expect(missing).not.toContain("/denied");
+    expect(unverified).toMatch(/^URLs that could not be verified\n/);
+    expect(unverified).toContain("| https://example.test/denied | 403 | HEAD | HTTP 403 |");
+    expect(unverified).toContain("| https://example.test/unreachable | — | HEAD | fetch failed |");
+    expect(unverified).not.toContain("/missing");
+  });
+
+  it("omits the missing section when requests are denied", () => {
+    const md = formatReport({
+      total: 1,
+      passed: 0,
+      failed: [{ url: "https://example.test/denied", ok: false, status: 403, reason: "HTTP 403", method: "HEAD" }],
+    });
+    expect(md).toContain("- Failed: **1**");
+    expect(md).toContain("## URLs that could not be verified");
+    expect(md).not.toContain("## URLs reported missing");
   });
 
   it("escapes pipe characters in reason text", () => {
