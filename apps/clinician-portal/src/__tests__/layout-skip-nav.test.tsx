@@ -1,10 +1,8 @@
 /**
  * @vitest-environment jsdom
  *
- * WCAG 2.1 AA compliance: verify the root layout renders a "skip to main
- * content" link as the first focusable element inside <body>, and that a
- * corresponding <main id="main-content"> target exists. (Issue #182, 2.4.1
- * Bypass Blocks.)
+ * Structural checks for the skip link and its programmatically focusable
+ * main landmark. Issue #916 tracks keyboard activation in a real browser.
  *
  * The RootLayout renders <html>/<body>, which React Testing Library cannot
  * mount inside a jsdom document directly, so we import the layout module
@@ -61,11 +59,12 @@ describe("clinician-portal RootLayout skip navigation", () => {
     expect(String(skipLink?.props?.children)).toMatch(/skip to main content/i);
   });
 
-  it("renders a <main> with id=main-content", () => {
+  it("renders the main-content target with programmatic focus enabled", () => {
     const mainEl = elements.find(
       (el) => el.type === "main" && el.props?.id === "main-content",
     );
     expect(mainEl).toBeDefined();
+    expect(mainEl?.props?.tabIndex).toBe(-1);
   });
 
   it("places the skip link before the <main> element in source order", () => {
