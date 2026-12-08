@@ -18,6 +18,10 @@ export interface CareTeamProvider {
 
 export interface SlotOption { start: string; end: string; available: boolean; }
 
+type SlotLoadState =
+  | { status: "idle" | "loading" | "error" }
+  | { status: "loaded"; slots: SlotOption[] };
+
 export interface BookPayload {
   providerId: string;
   appointmentType: AppointmentType;
@@ -54,25 +58,38 @@ export function BookAppointmentModal({ careTeam, onLoadSlots, onConfirm, onClose
   const [providerId, setProviderId] = useState("");
   const [apptType, setApptType] = useState<AppointmentType | "">("");
   const [date, setDate] = useState("");
-  const [slots, setSlots] = useState<SlotOption[] | null>(null);
-  const [slotsLoading, setSlotsLoading] = useState(false);
+  const [slotLoad, setSlotLoad] = useState<SlotLoadState>({ status: "idle" });
+  const [slotLoadAttempt, setSlotLoadAttempt] = useState(0);
   const [selectedSlot, setSelectedSlot] = useState<SlotOption | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const dateInputRef = useRef<HTMLInputElement | null>(null);
   useModalFocusTrap(true, dialogRef, onClose);
 
   useEffect(() => {
     if (step !== 3 || !providerId || !date) return;
     let cancelled = false;
-    setSlotsLoading(true); setSlots(null);
-    onLoadSlots({ providerId, date })
-      .then((r) => !cancelled && setSlots(r))
-      .catch(() => !cancelled && setSlots([]))
-      .finally(() => !cancelled && setSlotsLoading(false));
+    setSlotLoad({ status: "loading" });
+    onLoadSlots({ providerId, date }).then(
+      (slots) => { if (!cancelled) setSlotLoad({ status: "loaded", slots }); },
+      () => { if (!cancelled) setSlotLoad({ status: "error" }); },
+    );
     return () => { cancelled = true; };
-  }, [step, providerId, date, onLoadSlots]);
+  }, [step, providerId, date, onLoadSlots, slotLoadAttempt]);
 
   const provider = careTeam.find((p) => p.provider_id === providerId);
-  const canNext = (step === 1 && !!providerId) || (step === 2 && !!apptType) || (step === 3 && !!selectedSlot);
+  const slots = slotLoad.status === "loaded" ? slotLoad.slots : null;
+  const hasAvailableSelection = !!selectedSlot && slots?.some(
+    (slot) => slot.available && slot.start === selectedSlot.start && slot.end === selectedSlot.end,
+  ) === true;
+  const canNext = (step === 1 && !!providerId) ||
+    (step === 2 && !!apptType) ||
+    (step === 3 && hasAvailableSelection);
+
+  function retrySlots() {
+    setSelectedSlot(null);
+    setSlotLoadAttempt((attempt) => attempt + 1);
+    dateInputRef.current?.focus();
+  }
 
   function confirmBooking() {
     if (!providerId || !apptType || !selectedSlot) return;
@@ -130,14 +147,26 @@ export function BookAppointmentModal({ careTeam, onLoadSlots, onConfirm, onClose
         {step === 3 && (
           <Step heading="Select a time">
             <label htmlFor="slot-date" style={{ display: "block", marginBottom: 6, fontSize: "0.8rem", color: "#999" }}>Date</label>
-            <input id="slot-date" type="date" value={date}
+            <input ref={dateInputRef} id="slot-date" type="date" value={date}
               onChange={(e) => { setDate(e.target.value); setSelectedSlot(null); }}
               style={{ ...inputBase, marginBottom: "1rem" }} />
-            {date && slotsLoading && <p style={{ color: "#999", fontSize: "0.85rem" }}>Loading slots...</p>}
-            {date && !slotsLoading && slots?.length === 0 && (
+            {date && slotLoad.status === "loading" && (
+              <p style={{ color: "#999", fontSize: "0.85rem" }}>Loading slots...</p>
+            )}
+            {date && slotLoad.status === "error" && (
+              <div>
+                <p role="alert" style={{ color: "#ef4444", fontSize: "0.9rem" }}>
+                  Could not load available times.
+                </p>
+                <button type="button" tabIndex={0} onClick={retrySlots} style={btnGhost}>
+                  Try again
+                </button>
+              </div>
+            )}
+            {date && slots?.length === 0 && (
               <p style={{ color: "#999", fontSize: "0.85rem" }}>No slots available for this date. Try another day.</p>
             )}
-            {date && !slotsLoading && slots && slots.length > 0 && (
+            {date && slots && slots.length > 0 && (
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(110px, 1fr))", gap: 6 }}>
                 {slots.map((s) => {
                   const selected = selectedSlot?.start === s.start;
