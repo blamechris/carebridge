@@ -106,4 +106,34 @@ describe("BookAppointmentModal", () => {
 
     await screen.findByText(/no slots available/i);
   });
+
+  it("shows an availability error and retries the same provider and date", async () => {
+    const onLoadSlots = vi.fn()
+      .mockRejectedValueOnce(new Error("synthetic availability failure"))
+      .mockResolvedValueOnce(slots);
+    renderModal({ onLoadSlots });
+
+    fireEvent.click(screen.getByLabelText(/dr\. smith/i));
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    fireEvent.click(screen.getByLabelText(/follow-up/i));
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    const dateInput = screen.getByLabelText(/date/i);
+    fireEvent.change(dateInput, { target: { value: "2026-04-20" } });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load available times.");
+    expect(screen.queryByText(/no slots available/i)).toBeNull();
+    expect(screen.getByRole("button", { name: "Next" })).toBeDisabled();
+
+    const retry = screen.getByRole("button", { name: /try again/i });
+    retry.focus();
+    fireEvent.click(retry);
+    expect(document.activeElement).toBe(dateInput);
+    const slot = await screen.findByTestId("slot-option-2026-04-20T15:00:00.000Z");
+
+    expect(onLoadSlots).toHaveBeenCalledTimes(2);
+    expect(onLoadSlots).toHaveBeenLastCalledWith({ providerId: "prov-smith", date: "2026-04-20" });
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(slot);
+    expect(screen.getByRole("button", { name: "Next" })).toBeEnabled();
+  });
 });
