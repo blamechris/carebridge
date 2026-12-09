@@ -59,6 +59,8 @@ export function AppointmentsPageInner({
   const [error, setError] = useState<string | null>(null);
   const [isConfirming, setIsConfirming] = useState(false);
   const confirmationInFlight = useRef(false);
+  const showBookingModal = mode.kind === "book" ||
+    (mode.kind === "reschedule" && mode.phase === "slot");
 
   const providerMap = useMemo(() => {
     const map: Record<string, string> = {};
@@ -118,7 +120,8 @@ export function AppointmentsPageInner({
       } else {
         await onBook({ ...payload, patientId });
       }
-      setMode({ kind: "idle" });
+      // The patient may have dismissed this wizard and opened another dialog.
+      setMode((currentMode) => currentMode === mode ? { kind: "idle" } : currentMode);
     } catch (e) {
       const fallback = isReschedule ? "Failed to reschedule appointment" : "Failed to book appointment";
       setError(e instanceof Error ? e.message : fallback);
@@ -139,6 +142,8 @@ export function AppointmentsPageInner({
           Book appointment
         </button>
       </div>
+
+      {isConfirming && !showBookingModal && <p role="status">Saving appointment…</p>}
 
       {error && (
         <div role="alert" style={{
@@ -162,16 +167,13 @@ export function AppointmentsPageInner({
       {/* Book flow (standalone) AND reschedule slot picker both use the
           BookAppointmentModal; handleBookConfirm branches on `mode` to run
           either the `create` or the atomic `reschedule` call. */}
-      {(mode.kind === "book" ||
-        (mode.kind === "reschedule" && mode.phase === "slot")) && (
+      {showBookingModal && (
         <BookAppointmentModal
           careTeam={careTeam}
           onLoadSlots={onLoadSlots}
           onConfirm={handleBookConfirm}
           isConfirming={isConfirming}
-          onClose={() => {
-            if (!confirmationInFlight.current) setMode({ kind: "idle" });
-          }}
+          onClose={() => setMode({ kind: "idle" })}
         />
       )}
 

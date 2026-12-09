@@ -254,9 +254,6 @@ describe("AppointmentsPageInner", () => {
     expect(confirm).toHaveAttribute("aria-disabled", "true");
     expect(screen.getByRole("status")).toHaveTextContent("Saving appointment");
     expect(screen.getByRole("button", { name: "Back" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Close" })).toBeDisabled();
-    fireEvent.keyDown(confirm, { key: "Escape" });
-    expect(screen.getByRole("dialog", { name: /confirm booking/i })).toBeInTheDocument();
 
     await act(async () => rejectBooking(new Error("Synthetic booking failure")));
     expect(screen.getByRole("alert")).toHaveTextContent("Synthetic booking failure");
@@ -267,6 +264,39 @@ describe("AppointmentsPageInner", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(onBook).toHaveBeenCalledTimes(2);
     expect(onBook.mock.calls[1]).toEqual(onBook.mock.calls[0]);
+  });
+
+  it("lets the patient dismiss a pending booking and preserves a newly opened wizard", async () => {
+    let resolveBooking!: () => void;
+    const pendingBooking = new Promise<void>((resolve) => {
+      resolveBooking = resolve;
+    });
+    const onBook = vi.fn().mockReturnValueOnce(pendingBooking).mockResolvedValueOnce(undefined);
+    render(<AppointmentsPageInner {...props({ onBook, appointments: [] })} />);
+
+    const opener = screen.getByRole("button", { name: /book appointment/i });
+    opener.focus();
+    fireEvent.click(opener);
+    await walkBookWizard();
+
+    expect(screen.getByRole("button", { name: "Close" })).toBeEnabled();
+    fireEvent.keyDown(screen.getByRole("button", { name: /^confirm$/i }), { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(opener).toHaveFocus();
+    expect(screen.getByRole("status")).toHaveTextContent("Saving appointment");
+
+    fireEvent.click(opener);
+    await walkBookWizard();
+    expect(onBook).toHaveBeenCalledTimes(1);
+
+    await act(async () => resolveBooking());
+    const dialog = screen.getByRole("dialog", { name: /confirm booking/i });
+    expect(dialog).toBeInTheDocument();
+    expect(screen.queryByRole("status")).toBeNull();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /^confirm$/i }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(onBook).toHaveBeenCalledTimes(2);
   });
 
   it("legacy reschedule flow: cancels original, then auto-opens book and books new slot", async () => {

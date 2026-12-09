@@ -211,7 +211,7 @@ export function BookAppointmentModal({
         {isConfirming && <p role="status">Saving appointment…</p>}
 
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: "1.25rem" }}>
-          <button type="button" tabIndex={0} disabled={isConfirming} onClick={onClose} style={btnGhost}>Close</button>
+          <button type="button" tabIndex={0} onClick={onClose} style={btnGhost}>Close</button>
           {step > 1 && (
             <button type="button" tabIndex={0} disabled={isConfirming}
               onClick={() => setStep((p) => (p > 1 ? ((p - 1) as 1 | 2 | 3 | 4) : p))} style={btnGhost}>Back</button>
