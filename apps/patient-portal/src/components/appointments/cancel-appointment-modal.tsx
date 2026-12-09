@@ -8,6 +8,7 @@ export interface CancelAppointmentModalProps {
   appointmentId: string;
   heading?: string;
   confirmLabel?: string;
+  isCancelling?: boolean;
   onConfirm: (payload: { appointmentId: string; reason: string }) => void;
   onClose: () => void;
 }
@@ -16,18 +17,20 @@ export function CancelAppointmentModal({
   appointmentId,
   heading = "Cancel appointment",
   confirmLabel = "Confirm cancel",
+  isCancelling = false,
   onConfirm,
   onClose,
 }: CancelAppointmentModalProps) {
   const [reason, setReason] = useState("");
   const trimmed = reason.trim();
   const isValid = trimmed.length > 0;
+  const canSubmit = isValid && !isCancelling;
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useModalFocusTrap(true, dialogRef, onClose);
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!isValid) return;
+    if (!canSubmit) return;
     onConfirm({ appointmentId, reason: trimmed });
   }
 
@@ -49,16 +52,17 @@ export function CancelAppointmentModal({
           Reason (required)
         </label>
         <textarea id="cancel-reason" value={reason} onChange={(e) => setReason(e.target.value)}
-          rows={4} style={{ ...inputBase, width: "100%", resize: "vertical" }}
+          readOnly={isCancelling} rows={4} style={{ ...inputBase, width: "100%", resize: "vertical" }}
           placeholder="e.g., Scheduling conflict, feeling better, travel" />
+        {isCancelling && <p role="status">Cancelling appointment…</p>}
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: "1rem" }}>
           <button type="button" tabIndex={0} onClick={onClose} style={btnGhost}>Close</button>
-          <button type="submit" tabIndex={0} disabled={!isValid} style={{
+          <button type="submit" tabIndex={0} disabled={!isValid} aria-disabled={!canSubmit} style={{
             padding: "8px 16px",
-            backgroundColor: isValid ? "#ef4444" : "#333",
+            backgroundColor: canSubmit ? "#ef4444" : "#333",
             border: "none", borderRadius: 6,
-            color: isValid ? "#fff" : "#666",
-            cursor: isValid ? "pointer" : "not-allowed",
+            color: canSubmit ? "#fff" : "#666",
+            cursor: canSubmit ? "pointer" : "not-allowed",
             fontSize: "0.85rem",
           }}>
             {confirmLabel}

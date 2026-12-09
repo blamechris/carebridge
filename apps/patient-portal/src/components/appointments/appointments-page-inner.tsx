@@ -59,6 +59,8 @@ export function AppointmentsPageInner({
   const [error, setError] = useState<string | null>(null);
   const [isConfirming, setIsConfirming] = useState(false);
   const confirmationInFlight = useRef(false);
+  const [isCancelling, setIsCancelling] = useState(false);
+  const cancellationInFlight = useRef(false);
   const showBookingModal = mode.kind === "book" ||
     (mode.kind === "reschedule" && mode.phase === "slot");
 
@@ -72,33 +74,36 @@ export function AppointmentsPageInner({
     ? appointments.find((a) => a.id === mode.appointmentId) ?? null
     : null;
 
+  const showCancellationModal = activeAppointment !== null && (mode.kind === "cancel" ||
+    (mode.kind === "reschedule" && mode.phase === "reason"));
+
   async function handleCancelConfirm(args: { appointmentId: string; reason: string }) {
+    if (cancellationInFlight.current) return;
     setError(null);
-    // In reschedule mode we EITHER stash the reason and advance to the slot
-    // picker (atomic path) OR fall back to legacy cancel-then-book.
-    if (mode.kind === "reschedule") {
-      if (onReschedule) {
-        setMode({
-          kind: "reschedule",
-          appointmentId: args.appointmentId,
-          phase: "slot",
-          reason: args.reason,
-        });
-        return;
-      }
-      try {
-        await onCancel(args);
-        setMode({ kind: "book" });
-      } catch (e) {
-        setError(e instanceof Error ? e.message : "Failed to cancel appointment");
-      }
+
+    // The atomic flow collects a reason here and sends it with the new slot.
+    if (mode.kind === "reschedule" && onReschedule) {
+      setMode({
+        kind: "reschedule",
+        appointmentId: args.appointmentId,
+        phase: "slot",
+        reason: args.reason,
+      });
       return;
     }
+
+    cancellationInFlight.current = true;
+    setIsCancelling(true);
     try {
       await onCancel(args);
-      setMode({ kind: "idle" });
+      // Only the dialog that submitted the cancellation may finish this flow.
+      const nextMode: Mode = mode.kind === "reschedule" ? { kind: "book" } : { kind: "idle" };
+      setMode((currentMode) => currentMode === mode ? nextMode : currentMode);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to cancel appointment");
+    } finally {
+      cancellationInFlight.current = false;
+      setIsCancelling(false);
     }
   }
 
@@ -144,6 +149,7 @@ export function AppointmentsPageInner({
       </div>
 
       {isConfirming && !showBookingModal && <p role="status">Saving appointment…</p>}
+      {isCancelling && !showCancellationModal && <p role="status">Cancelling appointment…</p>}
 
       {error && (
         <div role="alert" style={{
@@ -177,9 +183,7 @@ export function AppointmentsPageInner({
         />
       )}
 
-      {(mode.kind === "cancel" ||
-        (mode.kind === "reschedule" && mode.phase === "reason")) &&
-        activeAppointment && (
+      {showCancellationModal && activeAppointment && (
         <CancelAppointmentModal
           appointmentId={activeAppointment.id}
           heading={
@@ -189,6 +193,7 @@ export function AppointmentsPageInner({
             mode.kind === "reschedule" ? "Continue" : "Confirm cancel"
           }
           onConfirm={handleCancelConfirm}
+          isCancelling={isCancelling}
           onClose={() => setMode({ kind: "idle" })}
         />
       )}
