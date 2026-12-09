@@ -96,9 +96,16 @@ export function AppointmentsPageInner({
     setIsCancelling(true);
     try {
       await onCancel(args);
-      // Only the dialog that submitted the cancellation may finish this flow.
-      const nextMode: Mode = mode.kind === "reschedule" ? { kind: "book" } : { kind: "idle" };
-      setMode((currentMode) => currentMode === mode ? nextMode : currentMode);
+      setMode((currentMode) => {
+        if (currentMode === mode) {
+          return mode.kind === "reschedule" ? { kind: "book" } : { kind: "idle" };
+        }
+        // A reopened form for this appointment can no longer change it.
+        const actsOnCancelledAppointment =
+          (currentMode.kind === "cancel" || currentMode.kind === "reschedule") &&
+          currentMode.appointmentId === args.appointmentId;
+        return actsOnCancelledAppointment ? { kind: "idle" } : currentMode;
+      });
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to cancel appointment");
     } finally {

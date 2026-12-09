@@ -272,6 +272,29 @@ describe("AppointmentsPageInner", () => {
     expect(screen.getByRole("dialog", { name: "Appointment details" })).toBeInTheDocument();
   });
 
+  it.each(["Cancel", "Reschedule"])("dismisses a reopened %s for the appointment just cancelled", async (action) => {
+    let resolveCancellation!: () => void;
+    const pendingCancellation = new Promise<void>((resolve) => {
+      resolveCancellation = resolve;
+    });
+    const onCancel = vi.fn().mockReturnValue(pendingCancellation);
+    render(<AppointmentsPageInner {...props({ onCancel })} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.change(screen.getByLabelText(/reason/i), { target: { value: "Scheduling conflict" } });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.getByRole("status")).toHaveTextContent("Cancelling appointment");
+
+    fireEvent.click(screen.getByRole("button", { name: action }));
+    expect(screen.getByRole("dialog", { name: `${action} appointment` })).toBeInTheDocument();
+
+    await act(async () => resolveCancellation());
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
   it("book flow: invokes onBook with the tRPC create payload", async () => {
     const onBook = vi.fn().mockResolvedValue(undefined);
     render(<AppointmentsPageInner {...props({ onBook, appointments: [] })} />);
