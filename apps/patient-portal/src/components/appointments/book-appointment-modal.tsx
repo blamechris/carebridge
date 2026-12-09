@@ -33,6 +33,7 @@ export interface BookAppointmentModalProps {
   careTeam: CareTeamProvider[];
   onLoadSlots: (args: { providerId: string; date: string }) => Promise<SlotOption[]>;
   onConfirm: (payload: BookPayload) => void;
+  isConfirming?: boolean;
   onClose: () => void;
 }
 
@@ -53,7 +54,9 @@ const formatSlot = (iso: string) => {
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 };
 
-export function BookAppointmentModal({ careTeam, onLoadSlots, onConfirm, onClose }: BookAppointmentModalProps) {
+export function BookAppointmentModal({
+  careTeam, onLoadSlots, onConfirm, isConfirming = false, onClose,
+}: BookAppointmentModalProps) {
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [providerId, setProviderId] = useState("");
   const [apptType, setApptType] = useState<AppointmentType | "">("");
@@ -92,7 +95,7 @@ export function BookAppointmentModal({ careTeam, onLoadSlots, onConfirm, onClose
   }
 
   function confirmBooking() {
-    if (!providerId || !apptType || !selectedSlot) return;
+    if (isConfirming || !providerId || !apptType || !selectedSlot) return;
     onConfirm({ providerId, appointmentType: apptType, startTime: selectedSlot.start, endTime: selectedSlot.end });
   }
 
@@ -205,10 +208,13 @@ export function BookAppointmentModal({ careTeam, onLoadSlots, onConfirm, onClose
           </Step>
         )}
 
+        {isConfirming && <p role="status">Saving appointment…</p>}
+
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: "1.25rem" }}>
-          <button type="button" tabIndex={0} onClick={onClose} style={btnGhost}>Close</button>
+          <button type="button" tabIndex={0} disabled={isConfirming} onClick={onClose} style={btnGhost}>Close</button>
           {step > 1 && (
-            <button type="button" tabIndex={0} onClick={() => setStep((p) => (p > 1 ? ((p - 1) as 1 | 2 | 3 | 4) : p))} style={btnGhost}>Back</button>
+            <button type="button" tabIndex={0} disabled={isConfirming}
+              onClick={() => setStep((p) => (p > 1 ? ((p - 1) as 1 | 2 | 3 | 4) : p))} style={btnGhost}>Back</button>
           )}
           {step < 4 && (
             <button type="button" tabIndex={0} disabled={!canNext}
@@ -216,7 +222,8 @@ export function BookAppointmentModal({ careTeam, onLoadSlots, onConfirm, onClose
               style={btnPrimary(canNext)}>Next</button>
           )}
           {step === 4 && (
-            <button type="button" tabIndex={0} onClick={confirmBooking} style={btnPrimary(true)}>Confirm</button>
+            <button type="button" tabIndex={0} aria-disabled={isConfirming} onClick={confirmBooking}
+              style={btnPrimary(!isConfirming)}>Confirm</button>
           )}
         </div>
       </div>

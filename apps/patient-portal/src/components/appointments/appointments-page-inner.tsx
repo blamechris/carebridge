@@ -14,7 +14,7 @@
  * appointment if the second call failed.
  */
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { AppointmentList, type AppointmentRow } from "./appointment-list";
 import {
   BookAppointmentModal, type BookPayload,
@@ -57,6 +57,8 @@ export function AppointmentsPageInner({
 }: AppointmentsPageInnerProps) {
   const [mode, setMode] = useState<Mode>({ kind: "idle" });
   const [error, setError] = useState<string | null>(null);
+  const [isConfirming, setIsConfirming] = useState(false);
+  const confirmationInFlight = useRef(false);
 
   const providerMap = useMemo(() => {
     const map: Record<string, string> = {};
@@ -99,33 +101,30 @@ export function AppointmentsPageInner({
   }
 
   async function handleBookConfirm(payload: BookPayload) {
+    if (confirmationInFlight.current) return;
+    confirmationInFlight.current = true;
+    setIsConfirming(true);
     setError(null);
-    // Atomic reschedule branch — the reason was collected in the prior
-    // cancel-style step; we now run a single `reschedule` call instead of
-    // the separate create.
-    if (
-      mode.kind === "reschedule" &&
-      mode.phase === "slot" &&
-      onReschedule
-    ) {
-      try {
+
+    const isReschedule = mode.kind === "reschedule" && mode.phase === "slot" && onReschedule !== undefined;
+    try {
+      if (isReschedule) {
         await onReschedule({
           appointmentId: mode.appointmentId,
           newStartTime: payload.startTime,
           newEndTime: payload.endTime,
           reason: mode.reason,
         });
-        setMode({ kind: "idle" });
-      } catch (e) {
-        setError(e instanceof Error ? e.message : "Failed to reschedule appointment");
+      } else {
+        await onBook({ ...payload, patientId });
       }
-      return;
-    }
-    try {
-      await onBook({ ...payload, patientId });
       setMode({ kind: "idle" });
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to book appointment");
+      const fallback = isReschedule ? "Failed to reschedule appointment" : "Failed to book appointment";
+      setError(e instanceof Error ? e.message : fallback);
+    } finally {
+      confirmationInFlight.current = false;
+      setIsConfirming(false);
     }
   }
 
@@ -169,7 +168,10 @@ export function AppointmentsPageInner({
           careTeam={careTeam}
           onLoadSlots={onLoadSlots}
           onConfirm={handleBookConfirm}
-          onClose={() => setMode({ kind: "idle" })}
+          isConfirming={isConfirming}
+          onClose={() => {
+            if (!confirmationInFlight.current) setMode({ kind: "idle" });
+          }}
         />
       )}
 

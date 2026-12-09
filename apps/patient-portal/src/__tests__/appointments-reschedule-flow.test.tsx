@@ -8,7 +8,7 @@
  */
 import React, { StrictMode } from "react";
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
-import { render, cleanup, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { render, cleanup, screen, act, fireEvent, waitFor, within } from "@testing-library/react";
 
 import {
   AppointmentsPageInner, type AppointmentsPageInnerProps,
@@ -235,6 +235,38 @@ describe("AppointmentsPageInner", () => {
         endTime: "2026-04-30T15:30:00.000Z",
       }),
     );
+  });
+
+  it("submits only once while saving and lets the patient retry after a failure", async () => {
+    let rejectBooking!: (reason: Error) => void;
+    const pendingBooking = new Promise<void>((_, reject) => {
+      rejectBooking = reject;
+    });
+    const onBook = vi.fn().mockReturnValueOnce(pendingBooking).mockResolvedValueOnce(undefined);
+    render(<AppointmentsPageInner {...props({ onBook, appointments: [] })} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /book appointment/i }));
+    await walkBookWizard();
+
+    const confirm = screen.getByRole("button", { name: /^confirm$/i });
+    fireEvent.click(confirm);
+    expect(onBook).toHaveBeenCalledTimes(1);
+    expect(confirm).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("status")).toHaveTextContent("Saving appointment");
+    expect(screen.getByRole("button", { name: "Back" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Close" })).toBeDisabled();
+    fireEvent.keyDown(confirm, { key: "Escape" });
+    expect(screen.getByRole("dialog", { name: /confirm booking/i })).toBeInTheDocument();
+
+    await act(async () => rejectBooking(new Error("Synthetic booking failure")));
+    expect(screen.getByRole("alert")).toHaveTextContent("Synthetic booking failure");
+    expect(confirm).toHaveFocus();
+    expect(confirm).not.toHaveAttribute("aria-disabled", "true");
+
+    fireEvent.click(confirm);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(onBook).toHaveBeenCalledTimes(2);
+    expect(onBook.mock.calls[1]).toEqual(onBook.mock.calls[0]);
   });
 
   it("legacy reschedule flow: cancels original, then auto-opens book and books new slot", async () => {
