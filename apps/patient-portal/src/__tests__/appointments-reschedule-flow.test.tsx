@@ -182,7 +182,7 @@ describe("AppointmentsPageInner", () => {
 
     const dialog = await screen.findByRole("dialog", { name: /select provider/i });
     const first = within(dialog).getByRole("radio", { name: /dr\. smith/i });
-    expect(document.activeElement).toBe(first);
+    await waitFor(() => expect(first).toHaveFocus());
     fireEvent.keyDown(first, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(document.activeElement).toBe(opener);
@@ -217,6 +217,82 @@ describe("AppointmentsPageInner", () => {
     await waitFor(() =>
       expect(onCancel).toHaveBeenCalledWith({ appointmentId: "appt-1", reason: "Feeling better" }),
     );
+  });
+
+  it("submits cancellation once while pending and allows retry with the same reason", async () => {
+    let rejectCancellation!: (reason: Error) => void;
+    const pendingCancellation = new Promise<void>((_, reject) => {
+      rejectCancellation = reject;
+    });
+    const onCancel = vi.fn().mockReturnValueOnce(pendingCancellation).mockResolvedValueOnce(undefined);
+    render(<AppointmentsPageInner {...props({ onCancel })} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.change(screen.getByLabelText(/reason/i), { target: { value: "Scheduling conflict" } });
+    const form = screen.getByRole("form", { name: "Cancel appointment" });
+    const confirm = within(form).getByRole("button", { name: "Confirm cancel" });
+    confirm.focus();
+    act(() => {
+      fireEvent.submit(form);
+      fireEvent.submit(form);
+    });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(confirm).toHaveAttribute("aria-disabled", "true");
+    expect(within(form).getByRole("status")).toHaveTextContent("Cancelling appointment");
+
+    await act(async () => rejectCancellation(new Error("Synthetic cancellation failure")));
+    expect(screen.getByRole("alert")).toHaveTextContent("Synthetic cancellation failure");
+    expect(confirm).toHaveFocus();
+    expect(confirm).not.toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(confirm);
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(onCancel.mock.calls).toEqual([
+      [{ appointmentId: "appt-1", reason: "Scheduling conflict" }],
+      [{ appointmentId: "appt-1", reason: "Scheduling conflict" }],
+    ]);
+  });
+
+  it.each(["Cancel", "Reschedule"])("preserves a newer dialog when a dismissed %s completes", async (action) => {
+    let resolveCancellation!: () => void;
+    const pendingCancellation = new Promise<void>((resolve) => {
+      resolveCancellation = resolve;
+    });
+    const onCancel = vi.fn().mockReturnValue(pendingCancellation);
+    render(<AppointmentsPageInner {...props({ onCancel })} />);
+
+    fireEvent.click(screen.getByRole("button", { name: action }));
+    fireEvent.change(screen.getByLabelText(/reason/i), { target: { value: "Scheduling conflict" } });
+    fireEvent.click(screen.getByRole("button", { name: /confirm cancel|continue/i }));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    fireEvent.click(screen.getByRole("button", { name: "View details" }));
+
+    await act(async () => resolveCancellation());
+    expect(screen.getByRole("dialog", { name: "Appointment details" })).toBeInTheDocument();
+  });
+
+  it.each(["Cancel", "Reschedule"])("dismisses a reopened %s for the appointment just cancelled", async (action) => {
+    let resolveCancellation!: () => void;
+    const pendingCancellation = new Promise<void>((resolve) => {
+      resolveCancellation = resolve;
+    });
+    const onCancel = vi.fn().mockReturnValue(pendingCancellation);
+    render(<AppointmentsPageInner {...props({ onCancel })} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.change(screen.getByLabelText(/reason/i), { target: { value: "Scheduling conflict" } });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.getByRole("status")).toHaveTextContent("Cancelling appointment");
+
+    fireEvent.click(screen.getByRole("button", { name: action }));
+    expect(screen.getByRole("dialog", { name: `${action} appointment` })).toBeInTheDocument();
+
+    await act(async () => resolveCancellation());
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(onCancel).toHaveBeenCalledTimes(1);
   });
 
   it("book flow: invokes onBook with the tRPC create payload", async () => {
