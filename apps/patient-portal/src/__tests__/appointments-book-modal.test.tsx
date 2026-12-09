@@ -95,6 +95,40 @@ describe("BookAppointmentModal", () => {
     });
   });
 
+  it("requires the same time to be reselected after changing providers", async () => {
+    const sharedSlot = slots[0];
+    const onLoadSlots = vi.fn().mockResolvedValue([sharedSlot]);
+    const { onConfirm } = renderModal({ onLoadSlots });
+
+    fireEvent.click(screen.getByLabelText(/dr\. smith/i));
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    fireEvent.click(screen.getByLabelText(/follow-up/i));
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    fireEvent.change(screen.getByLabelText(/date/i), { target: { value: "2026-04-20" } });
+    fireEvent.click(await screen.findByTestId(`slot-option-${sharedSlot.start}`));
+
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    fireEvent.click(screen.getByLabelText(/dr\. jones/i));
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+
+    const newSlot = await screen.findByTestId(`slot-option-${sharedSlot.start}`);
+    expect(onLoadSlots).toHaveBeenLastCalledWith({ providerId: "prov-jones", date: "2026-04-20" });
+    const next = screen.getByRole("button", { name: "Next" }) as HTMLButtonElement;
+    expect(next.disabled).toBe(true);
+
+    fireEvent.click(newSlot);
+    fireEvent.click(next);
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(onConfirm).toHaveBeenCalledWith({
+      providerId: "prov-jones",
+      appointmentType: "follow_up",
+      startTime: sharedSlot.start,
+      endTime: sharedSlot.end,
+    });
+  });
+
   it("shows empty-state when no slots available", async () => {
     renderModal({ onLoadSlots: vi.fn().mockResolvedValue([]) });
 
