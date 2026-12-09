@@ -25,12 +25,19 @@ vi.mock("../../app/sidebar", () => ({
 
 import RootLayout from "../../app/layout";
 
+type LayoutElement = React.ReactElement<{
+  children?: React.ReactNode;
+  href?: string;
+  id?: string;
+  tabIndex?: number;
+}>;
+
 /**
  * Recursively collect every React element in the tree into a flat array so
  * we can reason about ordering and attributes without mounting a full DOM.
  */
-function flatten(node: React.ReactNode): React.ReactElement[] {
-  const out: React.ReactElement[] = [];
+function flatten(node: React.ReactNode): LayoutElement[] {
+  const out: LayoutElement[] = [];
   const visit = (n: React.ReactNode) => {
     if (n == null || typeof n === "boolean") return;
     if (Array.isArray(n)) {
@@ -38,8 +45,9 @@ function flatten(node: React.ReactNode): React.ReactElement[] {
       return;
     }
     if (typeof n === "object" && "type" in n) {
-      out.push(n as React.ReactElement);
-      const children = (n as React.ReactElement).props?.children;
+      const element = n as LayoutElement;
+      out.push(element);
+      const children = element.props?.children;
       if (children !== undefined) visit(children);
     }
   };
