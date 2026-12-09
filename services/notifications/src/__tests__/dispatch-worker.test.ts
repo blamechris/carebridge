@@ -234,6 +234,48 @@ describe("dispatch-worker", () => {
     expect(mockPublishNotification).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps the saved flag notifications and publishes to the next recipient after a publish fails", async () => {
+    primeDispatch(
+      [{ user_id: "user-neuro" }, { user_id: "user-onco" }],
+      [
+        { id: "user-neuro", specialty: "Neurology", role: "physician" },
+        { id: "user-onco", specialty: "Hematology/Oncology", role: "physician" },
+      ],
+    );
+    const finishInsert = vi.fn((resolve: () => void) => resolve());
+    db.willInsert({ then: finishInsert });
+    mockPublishNotification.mockRejectedValueOnce(new Error("Redis unavailable"));
+
+    await expect(
+      processorFn({ data: makeEvent(), id: "job-publish-failure" }),
+    ).resolves.toBeUndefined();
+
+    expect(db.insert).toHaveBeenCalledOnce();
+    const records = getInsertedRecords();
+    expect(records.map(({ user_id }) => user_id)).toEqual(["user-neuro", "user-onco"]);
+    expect(finishInsert).toHaveBeenCalledOnce();
+    expect(finishInsert.mock.invocationCallOrder[0]).toBeLessThan(
+      mockPublishNotification.mock.invocationCallOrder[0],
+    );
+    expect(mockPublishNotification).toHaveBeenCalledTimes(2);
+    expect(mockPublishNotification).toHaveBeenNthCalledWith(
+      1,
+      "user-neuro",
+      expect.objectContaining({
+        id: records[0].id,
+        related_flag_id: "flag-1",
+      }),
+    );
+    expect(mockPublishNotification).toHaveBeenNthCalledWith(
+      2,
+      "user-onco",
+      expect.objectContaining({
+        id: records[1].id,
+        related_flag_id: "flag-1",
+      }),
+    );
+  });
+
   // ── Audience routing (issue #897 fix) ────────────────────────────
   //
   // Appointment reminders must NOT route via `careTeamAssignments` —
