@@ -11,6 +11,8 @@
  *     sessionStorage suppression flag so subsequent navigations don't
  *     re-show the banner.
  */
+import type { AppRouter } from "@carebridge/api-gateway/src/router.js";
+import type { inferRouterOutputs } from "@trpc/server";
 import React from "react";
 import { describe, it, expect, afterEach, vi, beforeEach } from "vitest";
 import {
@@ -38,7 +40,13 @@ vi.mock("next/navigation", () => ({
   useSearchParams: () => searchParamsMock,
 }));
 
-const getLaunchContextQuery = vi.fn(() => ({
+type LaunchContext = inferRouterOutputs<AppRouter>["epicAuth"]["getLaunchContext"];
+
+const getLaunchContextQuery = vi.fn<() => {
+  data: LaunchContext;
+  isLoading: boolean;
+  isError: boolean;
+}>(() => ({
   data: {
     epic_org_iss: "https://fhir.epic.example/api/FHIR/R4",
     epic_practitioner_fhir_id: "prac-1",
@@ -400,10 +408,7 @@ describe("EpicLaunchBanner", () => {
         epic_org_iss: "https://fhir.epic.example/api/FHIR/R4",
         epic_practitioner_fhir_id: "prac-1",
         epic_patient_fhir_id: "abc",
-        // Cast through unknown because the vi.fn's inferred return type
-        // pins this property to `null` from the module-level default;
-        // tests need a concrete encounter id to exercise the mismatch path.
-        launch_encounter_fhir_id: "real-enc" as unknown as null,
+        launch_encounter_fhir_id: "real-enc",
         expires_at: "2099-01-01T00:00:00Z",
       },
       isLoading: false,
