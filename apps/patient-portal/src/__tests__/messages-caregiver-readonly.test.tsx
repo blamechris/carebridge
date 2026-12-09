@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { FetchStatus, QueryStatus } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import PatientMessagesPage from "../../app/messages/page";
@@ -51,6 +51,10 @@ const listMessages = vi.fn((input: { conversationId: string }, options: { enable
 }));
 const createConversation = vi.fn();
 const sendMessage = vi.fn();
+const invalidateConversations = vi.fn();
+const invalidateMessages = vi.fn();
+const checkDelivery = vi.fn();
+const cacheMessages = vi.fn();
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push, replace }),
@@ -67,9 +71,10 @@ vi.mock("@/lib/use-my-patient", () => ({
 vi.mock("@/lib/trpc", () => ({
   trpc: {
     useUtils: () => ({
+      client: { messaging: { listMessages: { query: checkDelivery } } },
       messaging: {
-        listConversations: { invalidate: vi.fn() },
-        listMessages: { invalidate: vi.fn() },
+        listConversations: { invalidate: invalidateConversations },
+        listMessages: { invalidate: invalidateMessages, setData: cacheMessages },
       },
     }),
     messaging: {
@@ -81,16 +86,10 @@ vi.mock("@/lib/trpc", () => ({
         useQuery: (...args: Parameters<typeof listMessages>) => listMessages(...args),
       },
       createConversation: {
-        useMutation: ({ onSuccess }: { onSuccess: (result: { id: string }) => void }) => ({
-          mutate: (input: unknown) => {
-            createConversation(input);
-            onSuccess({ id: "new-conversation" });
-          },
-          isPending: false,
-        }),
+        useMutation: () => ({ mutateAsync: createConversation }),
       },
       sendMessage: {
-        useMutation: () => ({ mutate: sendMessage, isPending: false }),
+        useMutation: () => ({ mutate: sendMessage, mutateAsync: sendMessage, isPending: false }),
       },
     },
   },
@@ -108,6 +107,9 @@ describe("PatientMessagesPage", () => {
     Object.assign(recipientLookup, { data: [primary], status: "success", fetchStatus: "idle" });
     conversations = [conversation];
     vi.clearAllMocks();
+    createConversation.mockReset().mockResolvedValue({ id: "new-conversation" });
+    sendMessage.mockReset().mockResolvedValue({ id: "new-message" });
+    checkDelivery.mockReset().mockResolvedValue([]);
   });
 
   afterEach(cleanup);
@@ -170,7 +172,7 @@ describe("PatientMessagesPage", () => {
     expect(screen.queryByRole("button", { name: /new message/i })).not.toBeInTheDocument();
   });
 
-  it("lets patients compose a conversation and send the initial message", () => {
+  it("lets patients compose a conversation and send the initial message", async () => {
     authState.user = patientUser;
     conversations = [];
     render(<PatientMessagesPage />);
@@ -189,9 +191,158 @@ describe("PatientMessagesPage", () => {
       subject: "Visit question",
       participantIds: ["provider-1"],
     });
+    await waitFor(() => expect(screen.queryByRole("heading", { name: /new message to care team/i })).not.toBeInTheDocument());
     expect(sendMessage).toHaveBeenCalledExactlyOnceWith({
       conversationId: "new-conversation",
       body: "What should I bring?",
+    });
+  });
+
+  it("keeps the draft through both pending steps and resends to the created conversation", async () => {
+    authState.user = patientUser;
+    let finishCreate!: (result: { id: string }) => void;
+    let rejectSend!: (error: Error) => void;
+    let finishCheck!: (messages: Array<typeof message>) => void;
+    createConversation.mockReturnValueOnce(new Promise<{ id: string }>((resolve) => {
+      finishCreate = resolve;
+    }));
+    sendMessage.mockReturnValueOnce(new Promise<never>((_resolve, reject) => {
+      rejectSend = reject;
+    }));
+    checkDelivery.mockReturnValueOnce(new Promise<Array<typeof message>>((resolve) => {
+      finishCheck = resolve;
+    }));
+    render(<PatientMessagesPage />);
+    fireEvent.click(screen.getByRole("button", { name: /follow-up visit/i }));
+    fireEvent.change(screen.getByRole("textbox", { name: /reply/i }), {
+      target: { value: "Draft for the other thread" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /new message/i }));
+    const recipient = screen.getByLabelText("To");
+    const subject = screen.getByLabelText("Subject");
+    const body = screen.getByLabelText("Message");
+    const send = screen.getByRole("button", { name: /send message/i });
+    fireEvent.change(recipient, { target: { value: primary.provider_id } });
+    fireEvent.change(subject, { target: { value: "Visit question" } });
+    fireEvent.change(body, { target: { value: "What should I bring?" } });
+
+    fireEvent.click(send);
+    expect(send).toBeDisabled();
+    expect(body).toHaveAttribute("readonly");
+    fireEvent.click(send);
+    expect(createConversation).toHaveBeenCalledTimes(1);
+    expect(sendMessage).not.toHaveBeenCalled();
+
+    await act(async () => finishCreate({ id: "new-conversation" }));
+    expect(send).toBeDisabled();
+    expect(body).toHaveValue("What should I bring?");
+    expect(screen.getByRole("button", { name: /discard draft/i })).toBeDisabled();
+    fireEvent.click(send);
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+
+    conversations = [...conversations, { ...conversation, id: "new-conversation", subject: "Visit question" }];
+    await act(async () => rejectSend(new Error("synthetic delivery failure")));
+    expect(checkDelivery).toHaveBeenCalledExactlyOnceWith({
+      conversationId: "new-conversation",
+      limit: 50,
+    });
+    expect(screen.getByRole("button", { name: /checking delivery/i })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /send message/i })).not.toBeInTheDocument();
+    expect(body).toHaveValue("What should I bring?");
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+
+    const providerMessage = { ...message, body: "What should I bring?" };
+    await act(async () => finishCheck([providerMessage]));
+    expect(screen.getByRole("alert")).toHaveTextContent(/couldn.t find your message.*resend your draft/i);
+    expect(recipient).toHaveValue(primary.provider_id);
+    expect(recipient).toBeDisabled();
+    expect(subject).toHaveValue("Visit question");
+    expect(subject).toHaveAttribute("readonly");
+    expect(body).toHaveValue("What should I bring?");
+    expect(body).not.toHaveAttribute("readonly");
+    expect(listMessages).toHaveBeenLastCalledWith(
+      { conversationId: "new-conversation", limit: 50 },
+      { enabled: true },
+    );
+    expect(screen.queryByRole("textbox", { name: /reply/i })).not.toBeInTheDocument();
+    expect(invalidateConversations).toHaveBeenCalledTimes(1);
+    expect(cacheMessages).toHaveBeenCalledExactlyOnceWith(
+      { conversationId: "new-conversation", limit: 50 },
+      [providerMessage],
+    );
+
+    fireEvent.click(send);
+    await waitFor(() => expect(body).not.toBeInTheDocument());
+    expect(createConversation).toHaveBeenCalledTimes(1);
+    expect(sendMessage).toHaveBeenCalledTimes(2);
+    expect(sendMessage).toHaveBeenNthCalledWith(2, {
+      conversationId: "new-conversation",
+      body: "What should I bring?",
+    });
+    fireEvent.click(screen.getByRole("button", { name: /follow-up visit/i }));
+    expect(screen.getByRole("textbox", { name: /reply/i })).toHaveValue("Draft for the other thread");
+  });
+
+  it("checks again after a read failure and recognizes an already saved first message", async () => {
+    authState.user = patientUser;
+    const savedMessage = { ...message, sender_id: patientUser.id, body: "Where should I go?" };
+    sendMessage.mockRejectedValueOnce(new Error("synthetic response failure after insert"));
+    checkDelivery
+      .mockRejectedValueOnce(new Error("synthetic read failure"))
+      .mockResolvedValueOnce([savedMessage]);
+    render(<PatientMessagesPage />);
+    fireEvent.click(screen.getByRole("button", { name: /new message/i }));
+    fireEvent.change(screen.getByLabelText("To"), { target: { value: primary.provider_id } });
+    fireEvent.change(screen.getByLabelText("Subject"), { target: { value: "Visit question" } });
+    const body = screen.getByLabelText("Message");
+    fireEvent.change(body, { target: { value: "Where should I go?" } });
+    fireEvent.click(screen.getByRole("button", { name: /send message/i }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/couldn.t confirm delivery.*check delivery again/i);
+    expect(body).toHaveValue("Where should I go?");
+    expect(body).toHaveAttribute("readonly");
+    expect(screen.queryByRole("button", { name: /send message/i })).not.toBeInTheDocument();
+    expect(cacheMessages).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Check Delivery" }));
+    await waitFor(() => expect(body).not.toBeInTheDocument());
+    expect(checkDelivery).toHaveBeenCalledTimes(2);
+    expect(checkDelivery).toHaveBeenLastCalledWith({ conversationId: "new-conversation", limit: 50 });
+    expect(cacheMessages).toHaveBeenCalledExactlyOnceWith(
+      { conversationId: "new-conversation", limit: 50 },
+      [savedMessage],
+    );
+    expect(createConversation).toHaveBeenCalledTimes(1);
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: /new message/i })).toBeInTheDocument();
+  });
+
+  it("keeps the fields editable when conversation creation fails", async () => {
+    authState.user = patientUser;
+    createConversation.mockRejectedValueOnce(new Error("synthetic create failure"));
+    render(<PatientMessagesPage />);
+    fireEvent.click(screen.getByRole("button", { name: /new message/i }));
+    const recipient = screen.getByLabelText("To");
+    const subject = screen.getByLabelText("Subject");
+    const body = screen.getByLabelText("Message");
+    fireEvent.change(recipient, { target: { value: primary.provider_id } });
+    fireEvent.change(subject, { target: { value: "Visit question" } });
+    fireEvent.change(body, { target: { value: "Where should I go?" } });
+    fireEvent.click(screen.getByRole("button", { name: /send message/i }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/failed to create conversation.*draft/i);
+    expect(recipient).toBeEnabled();
+    expect(subject).not.toHaveAttribute("readonly");
+    expect(body).toHaveValue("Where should I go?");
+    expect(sendMessage).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: /send message/i }));
+    await waitFor(() => expect(body).not.toBeInTheDocument());
+    expect(createConversation).toHaveBeenCalledTimes(2);
+    expect(sendMessage).toHaveBeenCalledExactlyOnceWith({
+      conversationId: "new-conversation",
+      body: "Where should I go?",
     });
   });
 
@@ -264,7 +415,7 @@ describe("PatientMessagesPage", () => {
     expect(sendMessage).not.toHaveBeenCalled();
   });
 
-  it("keeps the draft and requires a current eligible recipient after a failed lookup", () => {
+  it("keeps the draft and requires a current eligible recipient after a failed lookup", async () => {
     authState.user = patientUser;
     const { rerender } = render(<PatientMessagesPage />);
     fireEvent.click(screen.getByRole("button", { name: /new message/i }));
@@ -308,6 +459,7 @@ describe("PatientMessagesPage", () => {
       subject: "Visit question",
       participantIds: [specialist.provider_id],
     });
+    await waitFor(() => expect(screen.queryByLabelText("Message")).not.toBeInTheDocument());
   });
 
   it("keeps the recipient lookup and compose sending disabled for unlinked patients", () => {
