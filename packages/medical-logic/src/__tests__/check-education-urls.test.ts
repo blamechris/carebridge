@@ -112,6 +112,36 @@ describe("checkUrl 405 → GET fallback", () => {
   });
 });
 
+describe("checkUrl 403 diagnostics", () => {
+  it.each([
+    [
+      "a challenge and Ray ID",
+      new Headers({ "cf-mitigated": "challenge", "cf-ray": "0123456789abcdef-SJC" }),
+      "cf-mitigated=challenge, cf-ray=0123456789abcdef-SJC",
+    ],
+    [
+      "a Ray ID without a challenge marker",
+      new Headers({ "cf-ray": "fedcba9876543210-IAD" }),
+      "cf-mitigated=absent, cf-ray=fedcba9876543210-IAD",
+    ],
+    [
+      "no Cloudflare headers",
+      new Headers(),
+      "cf-mitigated=absent, cf-ray=absent",
+    ],
+    [
+      "unrecognized header values",
+      new Headers({ "cf-mitigated": "challenge, other", "cf-ray": "malformed | data" }),
+      "cf-mitigated=unrecognized, cf-ray=unrecognized",
+    ],
+  ] as const)("reports %s", async (_label, headers, diagnostic) => {
+    const stub: typeof fetch = async () => new Response(null, { status: 403, headers });
+
+    const result = await checkUrl("https://example.test/denied", stub);
+    expect(result.reason).toBe(`HTTP 403 (${diagnostic})`);
+  });
+});
+
 describe("formatReport", () => {
   it("reports a clean all-pass run", () => {
     const report: Report = { total: 5, passed: 5, failed: [] };

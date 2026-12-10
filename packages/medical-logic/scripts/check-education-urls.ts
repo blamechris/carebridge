@@ -50,6 +50,23 @@ export function classifyStatus(status: number): "pass" | "retry-with-get" | "fai
   return "fail";
 }
 
+function describeHttpFailure(response: Response): string {
+  const status = `HTTP ${response.status}`;
+  if (response.status !== 403) return status;
+
+  // Restrict remote header values before including them in logs and the issue report.
+  const mitigated = response.headers.get("cf-mitigated");
+  const challenge = mitigated === null ? "absent" : mitigated === "challenge" ? mitigated : "unrecognized";
+  const ray = response.headers.get("cf-ray");
+  const rayId = ray === null
+    ? "absent"
+    : /^[a-f0-9]{16}(?:-[a-z]{3})?$/i.test(ray)
+      ? ray
+      : "unrecognized";
+
+  return `${status} (cf-mitigated=${challenge}, cf-ray=${rayId})`;
+}
+
 /**
  * Single-URL probe with HEAD-then-GET-on-405 semantics. `fetchImpl` is
  * injectable so tests can drive the 405-fallback branch deterministically.
@@ -93,7 +110,7 @@ export async function checkUrl(
         url,
         ok: false,
         status: res.status,
-        reason: `HTTP ${res.status}`,
+        reason: describeHttpFailure(res),
         method,
       };
     } catch (err) {
