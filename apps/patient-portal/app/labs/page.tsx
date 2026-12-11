@@ -23,7 +23,12 @@ export default function LabsPage() {
   const { user } = useAuth();
   const router = useRouter();
 
-  const { patient: myRecord, isLoading: patientLoading, isUnlinked } = useMyPatientRecord();
+  const {
+    patient: myRecord,
+    isLoading: patientLoading,
+    isError: patientLoadFailed,
+    isUnlinked,
+  } = useMyPatientRecord();
 
   const labsQuery = trpc.clinicalData.labs.getByPatient.useQuery(
     { patientId: myRecord?.id ?? "" },
@@ -62,16 +67,33 @@ export default function LabsPage() {
         </p>
       )}
 
-      {labsQuery.isLoading && (
-        <p style={{ color: "#999" }}>Loading lab results...</p>
+      <div role="status">
+        {!myRecord && patientLoading && (
+          <p style={{ color: "#999" }}>Loading your patient record...</p>
+        )}
+        {myRecord && labsQuery.isLoading && (
+          <p style={{ color: "#999" }}>Loading lab results...</p>
+        )}
+        {myRecord && labsQuery.isPending && labsQuery.fetchStatus === "paused" && (
+          <p style={{ color: "#999" }}>Waiting for a connection to load lab results.</p>
+        )}
+        {myRecord && labsQuery.isSuccess && panels.length === 0 && (
+          <p style={{ color: "#999" }}>No lab results available.</p>
+        )}
+      </div>
+
+      {!myRecord && patientLoadFailed && (
+        <p role="alert" style={{ color: "#ef4444" }}>
+          Failed to load your patient record. Refresh the page to try again.
+        </p>
       )}
 
-      {labsQuery.isError && (
-        <p role="alert" style={{ color: "#ef4444" }}>Failed to load lab results.</p>
-      )}
-
-      {panels.length === 0 && !labsQuery.isLoading && (
-        <p style={{ color: "#999" }}>No lab results available.</p>
+      {myRecord && labsQuery.isError && (
+        <p role="alert" style={{ color: "#ef4444" }}>
+          {panels.length > 0
+            ? "Failed to refresh lab results. Showing previously loaded results."
+            : "Failed to load lab results. Refresh the page to try again."}
+        </p>
       )}
 
       {panels.map((entry) => (
