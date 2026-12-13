@@ -75,7 +75,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   signNoteMock.mockResolvedValue({ id: NOTE_ID, status: "signed" });
   cosignNoteMock.mockResolvedValue({ id: NOTE_ID, status: "cosigned" });
-  amendNoteMock.mockResolvedValue({ id: NOTE_ID, status: "amended" });
+  amendNoteMock.mockResolvedValue({
+    note: { id: NOTE_ID, status: "amended" },
+    previous: { status: "signed", version: 1 },
+  });
 });
 
 describe("internal clinical-notes router — sign actor resolution (#884)", () => {
@@ -126,6 +129,7 @@ describe("internal clinical-notes router — cosign actor resolution (#884)", ()
 describe("internal clinical-notes router — amend actor resolution (#884)", () => {
   const amendInput = {
     noteId: NOTE_ID,
+    expectedVersion: 1,
     sections: [sampleSection],
     reason: "Correcting dose miscoded on signing.",
   };
@@ -141,6 +145,7 @@ describe("internal clinical-notes router — amend actor resolution (#884)", () 
       CTX_ACTOR_ID,
       amendInput.sections,
       amendInput.reason,
+      amendInput.expectedVersion,
     );
     // The spoof must never reach the service layer.
     const calls = amendNoteMock.mock.calls;

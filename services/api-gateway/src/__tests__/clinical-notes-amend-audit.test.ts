@@ -19,7 +19,8 @@
  * for each pre-amend status.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import type { User } from "@carebridge/shared-types";
+import type { ClinicalNote, User } from "@carebridge/shared-types";
+import { noteService } from "@carebridge/clinical-notes";
 
 const NOTE_ID = "11111111-1111-4111-8111-111111111111";
 const PATIENT_ID = "22222222-2222-4222-8222-222222222222";
@@ -30,13 +31,14 @@ type InsertedRow = { table: string; row: Record<string, unknown> };
 const insertedRows: InsertedRow[] = [];
 let preAmendRow: {
   patient_id: string;
-  status: string;
+  status: ClinicalNote["status"];
   version: number;
 } = {
   patient_id: PATIENT_ID,
   status: "signed",
   version: 3,
 };
+let committedPrevious: Pick<ClinicalNote, "status" | "version">;
 
 function tableOf(t: unknown): string {
   return (t as { __table?: string })?.__table ?? "unknown";
@@ -94,10 +96,13 @@ vi.mock("@carebridge/clinical-notes", () => ({
     cosignNote: vi.fn(),
     amendNote: vi.fn(
       async (noteId: string, _amendedBy: string, sections: unknown[]) => ({
-        id: noteId,
-        status: "amended",
-        version: preAmendRow.version + 1,
-        sections,
+        note: {
+          id: noteId,
+          status: "amended",
+          version: committedPrevious.version + 1,
+          sections,
+        },
+        previous: committedPrevious,
       }),
     ),
     getVersionHistory: vi.fn(async () => []),
@@ -143,6 +148,7 @@ const sampleSection = {
 
 const amendInput = {
   noteId: NOTE_ID,
+  expectedVersion: 3,
   sections: [sampleSection],
   reason: "Correcting dose miscoded on signing.",
 };
@@ -155,6 +161,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   insertedRows.length = 0;
   preAmendRow = { patient_id: PATIENT_ID, status: "signed", version: 3 };
+  committedPrevious = { status: "signed", version: 3 };
 });
 
 describe("clinicalNotes.amend audit — old_status / new_status / previous_version (#886)", () => {
@@ -174,9 +181,10 @@ describe("clinicalNotes.amend audit — old_status / new_status / previous_versi
     });
   });
 
-  it("writes audit details capturing the cosigned→amended transition", async () => {
-    preAmendRow = { patient_id: PATIENT_ID, status: "cosigned", version: 7 };
-    await callerFor(makeUser("physician")).amend(amendInput);
+  it("records a cosign committed after the gateway lookup as the prior state", async () => {
+    preAmendRow = { patient_id: PATIENT_ID, status: "signed", version: 7 };
+    committedPrevious = { status: "cosigned", version: 7 };
+    await callerFor(makeUser("physician")).amend({ ...amendInput, expectedVersion: 7 });
 
     const details = JSON.parse(auditRows()[0]!.row.details as string);
     expect(details).toMatchObject({
@@ -189,7 +197,8 @@ describe("clinicalNotes.amend audit — old_status / new_status / previous_versi
 
   it("writes audit details capturing the amended→amended (chain) transition", async () => {
     preAmendRow = { patient_id: PATIENT_ID, status: "amended", version: 12 };
-    await callerFor(makeUser("physician")).amend(amendInput);
+    committedPrevious = { status: "amended", version: 12 };
+    await callerFor(makeUser("physician")).amend({ ...amendInput, expectedVersion: 12 });
 
     const details = JSON.parse(auditRows()[0]!.row.details as string);
     expect(details).toMatchObject({
@@ -198,5 +207,16 @@ describe("clinicalNotes.amend audit — old_status / new_status / previous_versi
       previous_version: 12,
       new_version: 13,
     });
+  });
+
+  it("returns a conflict for a stale editor without recording a successful amendment", async () => {
+    const error = Object.assign(new Error("This note has a newer version."), {
+      name: "NoteConflictError",
+    });
+    vi.mocked(noteService.amendNote).mockRejectedValueOnce(error);
+
+    await expect(callerFor(makeUser("physician")).amend(amendInput))
+      .rejects.toMatchObject({ code: "CONFLICT", message: error.message });
+    expect(auditRows()).toHaveLength(0);
   });
 });

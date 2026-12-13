@@ -45,15 +45,17 @@ export class NoteStateError extends Error {
  * bumping it, so without the label `getVersionHistory` could not tell
  * a signed snapshot apart from the cosigned one that follows it.
  */
-async function archiveVersion(params: {
-  noteId: string;
-  version: number;
-  sections: unknown;
-  savedBy: string;
-  savedAt: string;
-  lifecycleEvent: NoteLifecycleEvent;
-}): Promise<void> {
-  const db = getDb();
+async function archiveVersion(
+  params: {
+    noteId: string;
+    version: number;
+    sections: unknown;
+    savedBy: string;
+    savedAt: string;
+    lifecycleEvent: NoteLifecycleEvent;
+  },
+  db: Pick<ReturnType<typeof getDb>, "insert"> = getDb(),
+): Promise<void> {
   await db.insert(noteVersions).values({
     id: crypto.randomUUID(),
     note_id: params.noteId,
@@ -340,6 +342,24 @@ export async function signNote(
   };
 }
 
+async function lockNoteForUpdate(
+  db: Pick<ReturnType<typeof getDb>, "select">,
+  noteId: string,
+) {
+  const [note] = await db
+    .select()
+    .from(clinicalNotes)
+    .where(eq(clinicalNotes.id, noteId))
+    .for("update")
+    .limit(1);
+
+  if (!note) {
+    throw new Error(`Note ${noteId} not found`);
+  }
+
+  return note;
+}
+
 /**
  * Cosign a signed clinical note.
  *
@@ -354,42 +374,38 @@ export async function cosignNote(
   noteId: string,
   cosignedBy: string,
 ): Promise<ClinicalNote> {
-  const db = getDb();
-  const now = new Date().toISOString();
+  const { existing, now } = await getDb().transaction(async (tx) => {
+    const existing = await lockNoteForUpdate(tx, noteId);
+    if (existing.status !== "signed") {
+      throw new NoteStateError(
+        `Cannot cosign note in status "${existing.status}": cosign requires status "signed"`,
+      );
+    }
 
-  const [existing] = await db
-    .select()
-    .from(clinicalNotes)
-    .where(eq(clinicalNotes.id, noteId))
-    .limit(1);
-
-  if (!existing) {
-    throw new Error(`Note ${noteId} not found`);
-  }
-
-  if (existing.status !== "signed") {
-    throw new NoteStateError(
-      `Cannot cosign note in status "${existing.status}": cosign requires status "signed"`,
+    const now = new Date().toISOString();
+    await archiveVersion(
+      {
+        noteId,
+        version: existing.version,
+        sections: existing.sections,
+        savedBy: cosignedBy,
+        savedAt: now,
+        lifecycleEvent: "cosigned",
+      },
+      tx,
     );
-  }
 
-  await archiveVersion({
-    noteId,
-    version: existing.version,
-    sections: existing.sections,
-    savedBy: cosignedBy,
-    savedAt: now,
-    lifecycleEvent: "cosigned",
+    await tx
+      .update(clinicalNotes)
+      .set({
+        status: "cosigned",
+        cosigned_at: now,
+        cosigned_by: cosignedBy,
+      })
+      .where(eq(clinicalNotes.id, noteId));
+
+    return { existing, now };
   });
-
-  await db
-    .update(clinicalNotes)
-    .set({
-      status: "cosigned",
-      cosigned_at: now,
-      cosigned_by: cosignedBy,
-    })
-    .where(eq(clinicalNotes.id, noteId));
 
   await emitClinicalEvent({
     id: crypto.randomUUID(),
@@ -422,61 +438,63 @@ export async function cosignNote(
  *
  * Amendments are the only way to change the content of a note after it
  * has been signed — direct edits (`updateNote`) are restricted to drafts.
- * The pre-amendment sections are archived to `note_versions` under the
- * current version number, then the live row is updated with the new
- * sections and an incremented version. Status transitions to `amended`
- * regardless of the prior state (signed → amended, cosigned → amended,
- * amended → amended). A non-empty `reason` is required and is recorded
- * in the emitted clinical event for downstream audit propagation.
+ * The editor's version must match the current version. Archiving the
+ * previous sections and updating the live note happen in one transaction.
+ * The committed transition supplies the previous status and version for
+ * the gateway audit. The amendment reason is recorded in the emitted event.
  */
 export async function amendNote(
   noteId: string,
   amendedBy: string,
   sections: NoteSection[],
   reason: string,
-): Promise<ClinicalNote> {
+  expectedVersion: number,
+): Promise<{
+  note: ClinicalNote;
+  previous: Pick<ClinicalNote, "status" | "version">;
+}> {
   if (!reason || reason.trim().length === 0) {
     throw new Error("Amendment reason is required");
   }
 
-  const db = getDb();
-  const now = new Date().toISOString();
+  const { existing, now, newVersion } = await getDb().transaction(async (tx) => {
+    const existing = await lockNoteForUpdate(tx, noteId);
+    if (existing.status === "draft") {
+      throw new NoteStateError(
+        "Cannot amend a draft note; use updateNote on drafts and sign before amending",
+      );
+    }
+    if (existing.version !== expectedVersion) {
+      throw new NoteConflictError(
+        "This note has a newer version. Reopen the amendment and review the latest note.",
+      );
+    }
 
-  const [existing] = await db
-    .select()
-    .from(clinicalNotes)
-    .where(eq(clinicalNotes.id, noteId))
-    .limit(1);
-
-  if (!existing) {
-    throw new Error(`Note ${noteId} not found`);
-  }
-
-  if (existing.status === "draft") {
-    throw new NoteStateError(
-      "Cannot amend a draft note; use updateNote on drafts and sign before amending",
+    const now = new Date().toISOString();
+    const newVersion = existing.version + 1;
+    await archiveVersion(
+      {
+        noteId,
+        version: existing.version,
+        sections: existing.sections,
+        savedBy: amendedBy,
+        savedAt: now,
+        lifecycleEvent: "amended",
+      },
+      tx,
     );
-  }
 
-  await archiveVersion({
-    noteId,
-    version: existing.version,
-    sections: existing.sections,
-    savedBy: amendedBy,
-    savedAt: now,
-    lifecycleEvent: "amended",
+    await tx
+      .update(clinicalNotes)
+      .set({
+        status: "amended",
+        sections,
+        version: newVersion,
+      })
+      .where(eq(clinicalNotes.id, noteId));
+
+    return { existing, now, newVersion };
   });
-
-  const newVersion = existing.version + 1;
-
-  await db
-    .update(clinicalNotes)
-    .set({
-      status: "amended",
-      sections,
-      version: newVersion,
-    })
-    .where(eq(clinicalNotes.id, noteId));
 
   await emitClinicalEvent({
     id: crypto.randomUUID(),
@@ -495,19 +513,25 @@ export async function amendNote(
   });
 
   return {
-    id: noteId,
-    patient_id: existing.patient_id,
-    provider_id: existing.provider_id,
-    encounter_id: existing.encounter_id ?? undefined,
-    template_type: existing.template_type as ClinicalNote["template_type"],
-    sections,
-    version: newVersion,
-    status: "amended",
-    signed_at: existing.signed_at ?? undefined,
-    signed_by: existing.signed_by ?? undefined,
-    cosigned_at: existing.cosigned_at ?? undefined,
-    cosigned_by: existing.cosigned_by ?? undefined,
-    created_at: existing.created_at,
+    note: {
+      id: noteId,
+      patient_id: existing.patient_id,
+      provider_id: existing.provider_id,
+      encounter_id: existing.encounter_id ?? undefined,
+      template_type: existing.template_type as ClinicalNote["template_type"],
+      sections,
+      version: newVersion,
+      status: "amended",
+      signed_at: existing.signed_at ?? undefined,
+      signed_by: existing.signed_by ?? undefined,
+      cosigned_at: existing.cosigned_at ?? undefined,
+      cosigned_by: existing.cosigned_by ?? undefined,
+      created_at: existing.created_at,
+    },
+    previous: {
+      status: existing.status as ClinicalNote["status"],
+      version: existing.version,
+    },
   };
 }
 

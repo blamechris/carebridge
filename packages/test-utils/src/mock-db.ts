@@ -124,6 +124,7 @@ function createChainProxy(
   const chainNames = [
     "from",
     "where",
+    "for",
     "limit",
     "orderBy",
     "values",

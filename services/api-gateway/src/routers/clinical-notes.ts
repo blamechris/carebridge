@@ -319,21 +319,8 @@ export const clinicalNotesRbacRouter = t.router({
       }
 
       const db = getDb();
-      // Capture the pre-amend status + version so the audit row can
-      // record the clinically-meaningful transition (#886). Amending a
-      // cosigned note is a different HIPAA-level event than amending a
-      // signed-but-not-cosigned one, and without the pair the audit row
-      // alone can't reconstruct which state the chart was in when the
-      // amendment happened. Reading before the service call gives us a
-      // snapshot of the row as it existed at the moment of the amend
-      // decision — races with a concurrent amend are safe because the
-      // service-side amend is itself ordered by DB row state.
       const [existing] = await db
-        .select({
-          patient_id: clinicalNotes.patient_id,
-          status: clinicalNotes.status,
-          version: clinicalNotes.version,
-        })
+        .select({ patient_id: clinicalNotes.patient_id })
         .from(clinicalNotes)
         .where(eq(clinicalNotes.id, input.noteId))
         .limit(1);
@@ -354,13 +341,19 @@ export const clinicalNotesRbacRouter = t.router({
           ctx.user.id,
           input.sections,
           input.reason,
+          input.expectedVersion,
         );
       } catch (err) {
-        if (err instanceof Error && err.name === "NoteStateError") {
+        if (
+          err instanceof Error &&
+          (err.name === "NoteStateError" || err.name === "NoteConflictError")
+        ) {
           throw new TRPCError({ code: "CONFLICT", message: err.message });
         }
         throw err;
       }
+
+      const { note, previous } = result;
 
       // Record the amendment reason explicitly — HIPAA amendment audit
       // requires the reason be retrievable alongside the actor/subject.
@@ -379,10 +372,10 @@ export const clinicalNotesRbacRouter = t.router({
           details: JSON.stringify({
             amended_by: ctx.user.id,
             reason: input.reason,
-            old_status: existing.status,
-            new_status: result.status,
-            previous_version: existing.version,
-            new_version: result.version,
+            old_status: previous.status,
+            new_status: note.status,
+            previous_version: previous.version,
+            new_version: note.version,
           }),
           ip_address: ctx.clientIp ?? "",
           success: true,
@@ -392,7 +385,7 @@ export const clinicalNotesRbacRouter = t.router({
         // See cosign above — audit failures are never surfaced.
       }
 
-      return result;
+      return note;
     }),
 
   getVersionHistory: protectedProcedure

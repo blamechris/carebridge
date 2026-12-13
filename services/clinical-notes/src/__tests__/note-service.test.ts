@@ -8,9 +8,10 @@ import type { NoteSection } from "@carebridge/shared-types";
 // .orderBy/.values/.set/.returning and resolves to the next queued result
 // when the chain is awaited.
 let db: MockDb;
+const transaction = vi.fn<(run: (tx: MockDb) => Promise<unknown>) => Promise<unknown>>();
 
 vi.mock("@carebridge/db-schema", () => ({
-  getDb: () => db,
+  getDb: () => ({ ...db, transaction }),
   clinicalNotes: {
     id: "id",
     patient_id: "patient_id",
@@ -82,6 +83,7 @@ const updatedSections = [
 beforeEach(() => {
   vi.clearAllMocks();
   db = createMockDb();
+  transaction.mockReset().mockImplementation((run) => run(db));
 });
 
 // ─────────────────────────────────────────────────────────────────
@@ -881,11 +883,110 @@ const cosignedRow = {
   cosigned_by: COSIGNER_ID,
 };
 
+type ArchivedAmendment = {
+  version: number;
+  sections: unknown;
+  lifecycle_event: string;
+};
+
+// This model serializes row transactions and only applies a successful callback's
+// writes. The real PostgreSQL row lock and rollback still need integration coverage.
+function createStoredAmendmentFixture(updateFailure?: Error) {
+  let current = signedRow;
+  const history: ArchivedAmendment[] = [];
+  let previousTransaction = Promise.resolve();
+  const transactions: MockDb[] = [];
+
+  transaction.mockImplementation((run) => {
+    const nextTransaction = previousTransaction.then(async () => {
+      const tx = createMockDb().willSelect([current]);
+      transactions.push(tx);
+      if (updateFailure) {
+        tx.update.mockImplementation(() => {
+          throw updateFailure;
+        });
+      }
+
+      const result = await run(tx);
+      for (const insert of tx.insert.calls) {
+        history.push(insert.chainArgs[0]?.[0] as ArchivedAmendment);
+      }
+      for (const update of tx.update.calls) {
+        const changes = update.chainArgs[0]?.[0] as Partial<typeof signedRow>;
+        current = { ...current, ...changes };
+      }
+      return result;
+    });
+    previousTransaction = nextTransaction.then(() => undefined, () => undefined);
+    return nextTransaction;
+  });
+
+  return { getCurrent: () => current, history, transactions };
+}
+
 describe("amendNote", () => {
+  it("commits one of two edits opened at the same version and preserves its history", async () => {
+    const { getCurrent, history, transactions } = createStoredAmendmentFixture();
+    const baseVersion = signedRow.version;
+    const competingSections = [{ ...updatedSections[0]!, free_text: "Competing correction" }];
+
+    const [saved, conflicted] = await Promise.allSettled([
+      amendNote(NOTE_ID, AMENDER_ID, updatedSections, AMEND_REASON, baseVersion),
+      amendNote(NOTE_ID, COSIGNER_ID, competingSections, AMEND_REASON, baseVersion),
+    ]);
+
+    expect(saved).toMatchObject({
+      status: "fulfilled",
+      value: {
+        note: { version: baseVersion + 1, sections: updatedSections },
+        previous: { status: "signed", version: baseVersion },
+      },
+    });
+    expect(conflicted).toMatchObject({ status: "rejected", reason: expect.any(NoteConflictError) });
+    expect(getCurrent()).toMatchObject({
+      status: "amended",
+      version: baseVersion + 1,
+      sections: updatedSections,
+    });
+    expect(history).toHaveLength(1);
+    expect(history[0]).toMatchObject({
+      version: baseVersion,
+      sections: signedRow.sections,
+      lifecycle_event: "amended",
+    });
+    expect(transactions).toHaveLength(2);
+    for (const tx of transactions) {
+      const read = tx.select.calls[0];
+      expect(read?.chainArgs[read.chain.indexOf("for")]).toEqual(["update"]);
+    }
+    expect(db.insert).not.toHaveBeenCalled();
+    expect(db.update).not.toHaveBeenCalled();
+    expect(emitClinicalEvent).toHaveBeenCalledOnce();
+  });
+
+  it("leaves the current note and history intact when the live write fails", async () => {
+    const failure = new Error("Could not write the amended note");
+    const { getCurrent, history, transactions } = createStoredAmendmentFixture(failure);
+
+    await expect(
+      amendNote(NOTE_ID, AMENDER_ID, updatedSections, AMEND_REASON, signedRow.version),
+    ).rejects.toBe(failure);
+
+    expect(transactions[0]?.insert).toHaveBeenCalledOnce();
+    expect(transactions[0]?.update).toHaveBeenCalledOnce();
+    expect(getCurrent()).toEqual(signedRow);
+    expect(history).toEqual([]);
+    expect(db.insert).not.toHaveBeenCalled();
+    expect(db.update).not.toHaveBeenCalled();
+    expect(emitClinicalEvent).not.toHaveBeenCalled();
+  });
+
   it("amends a signed note, creating a new version and archiving the prior", async () => {
     db.willSelect([signedRow]);
 
-    const result = await amendNote(NOTE_ID, AMENDER_ID, updatedSections, AMEND_REASON);
+    const { note: result } = await amendNote(
+      NOTE_ID, AMENDER_ID, updatedSections, AMEND_REASON, signedRow.version,
+    );
 
     expect(result.status).toBe("amended");
     expect(result.version).toBe(signedRow.version + 1);
@@ -895,7 +996,7 @@ describe("amendNote", () => {
   it("archives the pre-amendment version in note_versions with lifecycle_event=amended", async () => {
     db.willSelect([signedRow]);
 
-    await amendNote(NOTE_ID, AMENDER_ID, updatedSections, AMEND_REASON);
+    await amendNote(NOTE_ID, AMENDER_ID, updatedSections, AMEND_REASON, signedRow.version);
 
     expect(db.insert).toHaveBeenCalledTimes(1);
     const archived = db.insert.calls[0]?.chainArgs[0]?.[0] as {
@@ -915,7 +1016,7 @@ describe("amendNote", () => {
   it("updates the note row with new sections, bumped version, amended status", async () => {
     db.willSelect([signedRow]);
 
-    await amendNote(NOTE_ID, AMENDER_ID, updatedSections, AMEND_REASON);
+    await amendNote(NOTE_ID, AMENDER_ID, updatedSections, AMEND_REASON, signedRow.version);
 
     expect(db.update).toHaveBeenCalled();
     const updateCall = db.update.calls[0];
@@ -934,7 +1035,7 @@ describe("amendNote", () => {
   it("emits a note.amended event including the reason", async () => {
     db.willSelect([signedRow]);
 
-    await amendNote(NOTE_ID, AMENDER_ID, updatedSections, AMEND_REASON);
+    await amendNote(NOTE_ID, AMENDER_ID, updatedSections, AMEND_REASON, signedRow.version);
 
     expect(emitClinicalEvent).toHaveBeenCalledTimes(1);
     const event = emitClinicalEvent.mock.calls[0][0];
@@ -991,7 +1092,7 @@ describe("amendNote", () => {
       },
     ];
 
-    await amendNote(NOTE_ID, AMENDER_ID, amendedSections, AMEND_REASON);
+    await amendNote(NOTE_ID, AMENDER_ID, amendedSections, AMEND_REASON, signedRow.version);
 
     const event = emitClinicalEvent.mock.calls[0][0];
     // Lock in payload SHAPE, not just key truthiness. A regression where
@@ -1022,7 +1123,9 @@ describe("amendNote", () => {
   it("allows amending a cosigned note", async () => {
     db.willSelect([cosignedRow]);
 
-    const result = await amendNote(NOTE_ID, AMENDER_ID, updatedSections, AMEND_REASON);
+    const { note: result } = await amendNote(
+      NOTE_ID, AMENDER_ID, updatedSections, AMEND_REASON, signedRow.version,
+    );
 
     expect(result.status).toBe("amended");
   });
@@ -1030,7 +1133,9 @@ describe("amendNote", () => {
   it("allows amending an already-amended note (chain)", async () => {
     db.willSelect([{ ...signedRow, status: "amended" }]);
 
-    const result = await amendNote(NOTE_ID, AMENDER_ID, updatedSections, AMEND_REASON);
+    const { note: result } = await amendNote(
+      NOTE_ID, AMENDER_ID, updatedSections, AMEND_REASON, signedRow.version,
+    );
 
     expect(result.status).toBe("amended");
   });
@@ -1038,9 +1143,9 @@ describe("amendNote", () => {
   it("throws NoteStateError when amending a draft note", async () => {
     db.willSelect([{ ...existingRow, status: "draft" }]);
 
-    const error = await amendNote(NOTE_ID, AMENDER_ID, updatedSections, AMEND_REASON).catch(
-      (e: unknown) => e,
-    );
+    const error = await amendNote(
+      NOTE_ID, AMENDER_ID, updatedSections, AMEND_REASON, signedRow.version,
+    ).catch((e: unknown) => e);
 
     expect(error).toBeInstanceOf(NoteStateError);
     expect(emitClinicalEvent).not.toHaveBeenCalled();
@@ -1051,7 +1156,7 @@ describe("amendNote", () => {
     db.willSelect([]);
 
     await expect(
-      amendNote("nonexistent", AMENDER_ID, updatedSections, AMEND_REASON),
+      amendNote("nonexistent", AMENDER_ID, updatedSections, AMEND_REASON, signedRow.version),
     ).rejects.toThrow("Note nonexistent not found");
   });
 });

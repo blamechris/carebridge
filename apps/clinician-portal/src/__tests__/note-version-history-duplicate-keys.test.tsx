@@ -36,9 +36,7 @@ vi.mock("@/lib/auth-guard", () => ({
   AuthGuard: ({ children }: { children: React.ReactNode }) => <>{children}</>,
 }));
 
-// A simple physician user; the Sign button only shows on draft notes
-// and our fixture is "signed", so the user payload is only consulted
-// for the `canSign` guard.
+// A physician viewing a cosigned note.
 vi.mock("@/lib/auth", () => ({
   useAuth: () => ({ user: { id: "u-1", role: "physician", name: "Dr. T" } }),
 }));
@@ -112,23 +110,28 @@ vi.mock("@/lib/trpc", () => {
   const stubQuery = <T,>(data: T) => ({
     useQuery: () => ({ data, isLoading: false, isError: false }),
   });
+  const stubMutation = {
+    useMutation: () => ({
+      mutateAsync: vi.fn().mockResolvedValue(undefined),
+      reset: vi.fn(),
+      isPending: false,
+      error: null,
+    }),
+  };
 
   return {
     trpc: {
       useUtils: () => ({
         notes: {
           getById: { invalidate: vi.fn().mockResolvedValue(undefined) },
+          getByPatient: { invalidate: vi.fn().mockResolvedValue(undefined) },
         },
       }),
       notes: {
         getById: stubQuery(noteFixture),
-        sign: {
-          useMutation: () => ({
-            mutate: vi.fn(),
-            isPending: false,
-            isError: false,
-          }),
-        },
+        sign: stubMutation,
+        cosign: stubMutation,
+        amend: stubMutation,
       },
       patients: {
         getById: stubQuery(patientFixture),

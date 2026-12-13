@@ -276,13 +276,18 @@ describe("cosignNoteSchema", () => {
 describe("amendNoteSchema", () => {
   const validAmend = {
     noteId: UUID,
+    expectedVersion: 3,
     sections: [validSection],
     reason: "Correcting medication dose recorded in error.",
   };
 
-  it("accepts valid amendment with reason and sections", () => {
-    const result = amendNoteSchema.safeParse(validAmend);
-    expect(result.success).toBe(true);
+  it("accepts a valid amendment and retains the editor's version", () => {
+    expect(amendNoteSchema.parse(validAmend)).toEqual(validAmend);
+  });
+
+  it("requires the version the amendment was based on", () => {
+    const { expectedVersion: _expectedVersion, ...withoutVersion } = validAmend;
+    expect(amendNoteSchema.safeParse(withoutVersion).success).toBe(false);
   });
 
   it("rejects empty reason", () => {
