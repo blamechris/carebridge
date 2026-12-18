@@ -32,6 +32,9 @@ const password = process.env.DEMO_PASSWORD || `Demo-${crypto.randomBytes(9).toSt
 
 let stack = null;
 let stackExited = false;
+// Set once the launcher reports it passed its port/PID checks and owns the run.
+// A refused launch (another demo already up) must not tear that demo down.
+let stackClaimed = false;
 let finishing = false;
 
 function launchStack() {
@@ -52,6 +55,7 @@ function launchStack() {
     stack.stdout.on("data", (chunk) => {
       process.stdout.write(chunk);
       buf += chunk.toString();
+      if (buf.includes("DEMO_CLAIMED")) stackClaimed = true;
       const m = buf.match(/DEMO_READY (.*)/);
       if (m) {
         clearTimeout(timer);
@@ -81,6 +85,10 @@ async function teardown() {
     while (!stackExited && Date.now() < deadline) await new Promise((r) => setTimeout(r, 250));
     if (!stackExited) stack.kill("SIGKILL");
   }
+  if (!stackClaimed) {
+    say("launcher never claimed the run; leaving any existing demo alone");
+    return;
+  }
   // Belt and braces: the launcher's own down path removes containers and strays.
   spawnSync(process.execPath, [join(demoDir, "demo.mjs"), "--down"], { cwd: root, stdio: "inherit" });
 }
@@ -90,13 +98,18 @@ async function main() {
   try {
     const ready = await launchStack();
     say(`stack ready after ${secs()}; running Playwright`);
-    const env = {
-      ...process.env,
+    // Provider keys from the caller's shell have no business in the browser run.
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(
+        ([k]) => !/(_API_KEY|_TOKEN|_SECRET)$/.test(k) && !k.startsWith("EPIC_"),
+      ),
+    );
+    Object.assign(env, {
       DEMO_CLINICIAN_URL: ready.clinician,
       DEMO_PATIENT_URL: ready.patient,
       DEMO_API_URL: ready.api,
       DEMO_PASSWORD: ready.password || password,
-    };
+    });
     const pw = spawn("pnpm", ["exec", "playwright", "test", ...pwArgs], {
       cwd: demoDir,
       env,

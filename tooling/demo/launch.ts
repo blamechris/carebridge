@@ -194,6 +194,7 @@ function runStep(
       cwd: opts.cwd,
       env: opts.env,
       stdio: ["ignore", opts.capture ? "pipe" : fd, fd],
+      detached: true, // own process group so shutdown reaches build grandchildren
     });
     let stdout = "";
     if (opts.capture) {
@@ -333,7 +334,7 @@ async function shutdown(code: number): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   log("stopping...");
-  if (currentStep && currentStep.exitCode === null) currentStep.kill("SIGTERM");
+  if (currentStep && currentStep.exitCode === null) signalGroup(currentStep, "SIGTERM");
   for (const m of managed) signalGroup(m.child, "SIGTERM");
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline && managed.some((m) => isAlive(m.child))) await sleep(200);
@@ -451,6 +452,8 @@ async function main() {
 
   writeFileSync(PID_FILE, JSON.stringify({ pid: process.pid, started: new Date().toISOString() }));
   ownsRun = true;
+  // demo:verify keys on this line: only a run that got this far is its to tear down.
+  log("DEMO_CLAIMED this launcher owns the demo run");
   const t0 = Date.now();
   const elapsed = () => `${Math.round((Date.now() - t0) / 1000)}s`;
 

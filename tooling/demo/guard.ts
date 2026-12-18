@@ -67,12 +67,9 @@ export function evaluateDemoGuard(input: DemoGuardInput): DemoGuardResult {
           `database port "${url.port || "(default)"}" is not the demo port ${DEMO_DB_PORT}`,
         );
       }
-      let database = "";
-      try {
-        database = decodeURIComponent(url.pathname.replace(/^\//, ""));
-      } catch {
-        database = url.pathname;
-      }
+      // The driver uses the path undecoded, so compare it raw; any
+      // percent-encoding is refused rather than interpreted.
+      const database = url.pathname.replace(/^\//, "");
       if (database !== DEMO_DB_NAME) {
         reasons.push(`database name "${database}" is not "${DEMO_DB_NAME}"`);
       }

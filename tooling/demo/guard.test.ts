@@ -65,6 +65,13 @@ describe("evaluateDemoGuard", () => {
     ).toMatch(/not loopback/);
   });
 
+  it("refuses a percent-encoded database name", () => {
+    expect(
+      reasonsFor({ databaseUrl: "postgresql://u:p@127.0.0.1:55432/carebridge%5fdemo" })
+        .join("\n"),
+    ).toMatch(/database name/);
+  });
+
   it("refuses the default Postgres port", () => {
     expect(
       reasonsFor({ databaseUrl: "postgresql://u:p@localhost:5432/carebridge_demo" })

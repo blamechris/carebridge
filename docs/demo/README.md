@@ -44,8 +44,9 @@ To pin the password (for scripted runs), set `DEMO_PASSWORD` in the environment 
 
 ## Stop
 
-Press Ctrl-C in the terminal running `pnpm demo`, or send it SIGTERM. Both stop
-every process and remove the containers. From another shell:
+Press Ctrl-C in the terminal running `pnpm demo`. That stops every process and
+removes the containers. Don't `kill` the `pnpm` process itself: pnpm does not
+pass SIGTERM on, so the launcher keeps running. From another shell, use:
 
 ```bash
 pnpm demo:down
@@ -86,6 +87,12 @@ The check lives in `tooling/demo/guard.ts` (unit tests in `guard.test.ts`).
 The launcher also refuses to start if any of its ports is already in use, so it
 cannot disturb another service. Postgres data lives on tmpfs and secrets are
 generated per run in memory, so nothing persists after `pnpm demo:down`.
+
+The guard is only as strong as that marker: it proves the target looks like the
+demo database, not who created it. Anything listening on loopback port `55432`
+under the name `carebridge_demo` with that comment would pass, for example an
+SSH tunnel to another server set up to match. Don't point the demo at anything
+you would mind losing.
 
 ## Demo script
 
