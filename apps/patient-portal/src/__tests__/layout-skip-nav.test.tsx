@@ -18,6 +18,7 @@ vi.mock("../../app/providers", () => ({
   Providers: ({ children }: { children: React.ReactNode }) => <>{children}</>,
 }));
 
+import { DemoBanner } from "@carebridge/portal-shared/demo-banner";
 import RootLayout from "../../app/layout";
 
 type LayoutElement = React.ReactElement<{
@@ -79,5 +80,13 @@ describe("patient-portal RootLayout skip navigation", () => {
     );
     expect(skipIdx).toBeGreaterThanOrEqual(0);
     expect(mainIdx).toBeGreaterThan(skipIdx);
+  });
+
+  it("mounts the demo banner after the skip link so the skip link stays first", () => {
+    const skipIdx = elements.findIndex(
+      (el) => el.type === "a" && el.props?.href === "#main-content",
+    );
+    const bannerIdx = elements.findIndex((el) => el.type === DemoBanner);
+    expect(bannerIdx).toBeGreaterThan(skipIdx);
   });
 });
