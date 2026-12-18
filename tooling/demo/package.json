@@ -1,0 +1,22 @@
+{
+  "name": "@carebridge/demo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "One-command synthetic demo: disposable Postgres/Redis, synthetic seed, services and both portals.",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@carebridge/db-schema": "workspace:*",
+    "drizzle-orm": "^0.38.0",
+    "postgres": "^3.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  }
+}

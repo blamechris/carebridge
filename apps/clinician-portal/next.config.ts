@@ -1,6 +1,9 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  // `pnpm demo` builds into its own directory so it never clobbers (or is
+  // clobbered by) a developer's regular `.next` output.
+  distDir: process.env.CAREBRIDGE_DEMO_DIST_DIR || ".next",
   transpilePackages: [
     "@carebridge/shared-types",
     "@carebridge/shared-types",

@@ -13,3 +13,5 @@ services/epic-connector/scripts/
 
 # Claude Code runtime state — local-only.
 .claude/*.lock
+.next-demo/
+tooling/demo/.run/
