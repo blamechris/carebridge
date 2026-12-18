@@ -7,6 +7,7 @@ import "./globals.css";
 import { Sidebar } from "./sidebar";
 import { Providers } from "./providers";
 import { EpicLaunchBanner } from "@/components/epic-launch-banner";
+import { DemoBanner } from "@carebridge/portal-shared/demo-banner";
 
 export const metadata: Metadata = {
   title: "CareBridge | Clinician Portal",
@@ -39,6 +40,10 @@ export default function RootLayout({
               tabIndex={-1}
               role="main"
             >
+              {/* Demo mode only (NEXT_PUBLIC_CAREBRIDGE_DEMO=synthetic). Lives
+                  in the content column because the sidebar is position:fixed
+                  and would cover a bar above .app-layout. */}
+              <DemoBanner style={{ marginBottom: 20, borderRadius: 6 }} />
               {/* Epic launch-context banner (#1182) — only renders when
                   arriving from the SMART App Launch callback with patient
                   context in the URL. Wrapped in Suspense because

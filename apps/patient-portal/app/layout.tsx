@@ -6,6 +6,7 @@ import "./globals.css";
 import { Providers } from "./providers";
 import { CaregiverIndicator } from "@/components/caregiver-indicator";
 import { PatientSelector } from "@/components/patient-selector";
+import { DemoBanner } from "@carebridge/portal-shared/demo-banner";
 
 export const metadata: Metadata = {
   title: "CareBridge — Patient Portal",
@@ -30,6 +31,9 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           <a href="#main-content" className="skip-to-main">
             Skip to main content
           </a>
+          {/* Demo mode only (NEXT_PUBLIC_CAREBRIDGE_DEMO=synthetic). Placed
+              after the skip link so the skip link stays first in tab order. */}
+          <DemoBanner style={{ margin: "-2rem -2rem 1.5rem" }} />
           <header style={{ borderBottom: "1px solid #2a2a2a", paddingBottom: "1rem", marginBottom: "2rem" }}>
             <h1 style={{ margin: 0, fontSize: "1.5rem" }}>CareBridge</h1>
             <p style={{ margin: "0.25rem 0 0", color: "#999", fontSize: "0.875rem" }}>Patient Portal</p>
