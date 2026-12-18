@@ -33,10 +33,14 @@ const DAY = 86_400_000;
 const daysAgo = (n: number) => new Date(Date.now() - n * DAY).toISOString();
 const now = () => new Date().toISOString();
 
-/** ISO timestamp `offsetDays` from today at the given UTC time. */
-function atUtc(offsetDays: number, hour: number, minute = 0): string {
+/**
+ * ISO timestamp `offsetDays` from today at the given LOCAL clock time of the
+ * machine running the seed, so the schedule shows normal clinic hours in a
+ * browser on the same timezone (the Playwright run pins its browser to it).
+ */
+function atLocal(offsetDays: number, hour: number, minute = 0): string {
   const d = new Date(Date.now() + offsetDays * DAY);
-  d.setUTCHours(hour, minute, 0, 0);
+  d.setHours(hour, minute, 0, 0);
   return d.toISOString();
 }
 
@@ -383,15 +387,15 @@ async function seed() {
       return { id: uuid(), patient_id: patient, provider_id: provider, appointment_type: type, start_time: start, end_time: end, status, location, reason, created_at: daysAgo(14), updated_at: daysAgo(14) };
     };
     await db.insert(schema.appointments).values([
-      appt(juniper, drAvery, "follow_up", atUtc(-12, 15), "completed", "Chemotherapy follow-up"),
-      appt(juniper, drAvery, "follow_up", atUtc(0, 15), "confirmed", "Evaluate new headache"),
-      appt(juniper, drQuinn, "new_patient", atUtc(3, 14), "scheduled", "Neurology consult for new headache"),
-      appt(juniper, drAvery, "follow_up", atUtc(21, 16), "scheduled", "Cycle 4 check-in"),
-      appt(thistle, drAvery, "follow_up", atUtc(0, 14), "confirmed", "Pemetrexed cycle review"),
-      appt(thistle, drQuinn, "telehealth", atUtc(5, 17), "scheduled", "Telehealth neurology baseline", "Video visit"),
-      appt(basil, drAvery, "follow_up", atUtc(1, 18), "scheduled", "Blood pressure recheck"),
-      appt(wren, drAvery, "follow_up", atUtc(0, 19), "scheduled", "Asthma control check"),
-      appt(wren, drAvery, "follow_up", atUtc(7, 16), "scheduled", "Inhaler technique review"),
+      appt(juniper, drAvery, "follow_up", atLocal(-12, 10), "completed", "Chemotherapy follow-up"),
+      appt(juniper, drAvery, "follow_up", atLocal(0, 10), "confirmed", "Evaluate new headache"),
+      appt(juniper, drQuinn, "new_patient", atLocal(3, 9), "scheduled", "Neurology consult for new headache"),
+      appt(juniper, drAvery, "follow_up", atLocal(21, 11), "scheduled", "Cycle 4 check-in"),
+      appt(thistle, drAvery, "follow_up", atLocal(0, 9), "confirmed", "Pemetrexed cycle review"),
+      appt(thistle, drQuinn, "telehealth", atLocal(5, 13), "scheduled", "Telehealth neurology baseline", "Video visit"),
+      appt(basil, drAvery, "follow_up", atLocal(1, 14), "scheduled", "Blood pressure recheck"),
+      appt(wren, drAvery, "follow_up", atLocal(0, 15), "scheduled", "Asthma control check"),
+      appt(wren, drAvery, "follow_up", atLocal(7, 11), "scheduled", "Inhaler technique review"),
     ]);
 
     // ─── Messages ──────────────────────────────────────────────────

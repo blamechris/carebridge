@@ -13,6 +13,7 @@
     "db:seed": "node --import tsx tooling/seed/index.ts",
     "demo": "node tooling/demo/demo.mjs",
     "demo:down": "node tooling/demo/demo.mjs --down",
+    "demo:verify": "node tooling/demo/verify.mjs",
     "clean": "turbo clean",
     "smoke-test": "tsx tooling/smoke-test.ts",
     "check:dev-concurrency": "node scripts/check-dev-concurrency.mjs",

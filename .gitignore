@@ -15,3 +15,5 @@ services/epic-connector/scripts/
 .claude/*.lock
 .next-demo/
 tooling/demo/.run/
+tooling/demo/test-results/
+tooling/demo/playwright-report/
