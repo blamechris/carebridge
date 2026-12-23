@@ -37,8 +37,9 @@ examples](docs/direction/patient-family-first.md). The research implementation
 described below and all clinical-use and deployment restrictions above remain in
 effect.
 
-<!-- Hero visual: a live capture of the clinician-portal flag-review workflow is
-     tracked in #1331 and will be embedded here once it exists. No placeholder. -->
+![Clinician portal, AI Flags tab: a critical ONCO-VTE-NEURO-001 flag for the synthetic patient Juniper Sample, with its rationale, recommended action and Acknowledge, Resolve and Dismiss controls](docs/demo/screenshots/12-clinician-juniper-critical-flag.png)
+
+*Synthetic demo data. More in [Screenshots](#screenshots).*
 
 A deterministic rules engine paired with an explainable AI oversight layer that surfaces cross-chart inconsistencies for clinician review. It is a first-pass safety net flagging known dangerous patterns — a checklist for the reviewing clinician, not a diagnosis, a verdict, or a second opinion.
 
@@ -62,6 +63,16 @@ For the explicit PostgreSQL connection contract, separate migration injection,
 operator preflight and current qualification limits, see
 [PostgreSQL connections](docs/postgresql-connections.md). Bundled development remains
 the quick-start baseline; customer-managed topologies are not yet qualified.
+
+## Screenshots
+
+These come from the one-command synthetic demo (`pnpm demo`, walkthrough in
+[`docs/demo/README.md`](docs/demo/README.md)). Every patient, clinician and record
+shown is invented; `pnpm demo:verify` regenerates the images.
+
+| Patient portal | Clinician writes a note | Rule fires from the note |
+| --- | --- | --- |
+| [![Patient dashboard for a synthetic patient: details, vitals and active medications](docs/demo/screenshots/02-patient-dashboard.png)](docs/demo/screenshots/02-patient-dashboard.png) | [![New SOAP note for a synthetic patient with the chief complaint "New persistent headache"](docs/demo/screenshots/14-clinician-thistle-note.png)](docs/demo/screenshots/14-clinician-thistle-note.png) | [![A critical ONCO-VTE-NEURO-001 flag raised seconds after the note was saved](docs/demo/screenshots/16-clinician-thistle-flag-raised.png)](docs/demo/screenshots/16-clinician-thistle-flag-raised.png) |
 
 ## Quick Start
 
