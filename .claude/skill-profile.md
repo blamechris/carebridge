@@ -113,17 +113,9 @@ Mindset: "Is this type-safe end-to-end? Does it handle clinical data correctly, 
 ## autonomous-dev-flow Customizations
 
 ### Self-merge posture
-- **Withheld.** This repo does NOT grant unattended merge authority. Critical Rule 5
-  must be written in its WITHHELD form: the session never merges, the Unattended Merge
-  Gate does not apply, and every finished PR is flagged in the session report and left
-  open for the user. Because there are no session merges, the skill also OMITS the
-  `### Merged by this session` report section — an empty merge table reads as though a
-  merge happened.
-- **Why this is recorded here and not only in the skill file:** `.claude/commands/` is
-  regenerated wholesale on every `skill update`, while this profile is not. Without this
-  block, the next update silently takes the template's default posture (gated
-  self-merge) and re-enables unattended merges on a repo that never granted them. This
-  profile entry is the durable record; the command file is the derived artifact.
+**Gated.** Delegated implementation in normal and prime-directive modes includes merging its in-scope PRs once every Unattended Merge Gate condition is met, then verifying and recording delivery. Honor explicit user holds and actual repository/host restrictions. Set by /project-genesis; flip it by editing both pins.
+
+Owner rule (2026-12-24): no repository requires the owner to merge personally. The only exception is a project that deploys to an app store, or is in production with a user base; this repository is neither today. Forked or outside-contributor PRs still need the owner's approval, and any deploy or release step keeps its own gate.
 
 ### Branch Prefix
 - Uses `feat/` (not `auto/`) — matches existing naming conventions
@@ -214,18 +206,9 @@ Shares all customization points with `autonomous-dev-flow` above.
   — kept outside the repo (nothing at the repo root is gitignored for it)
 
 ### Self-merge posture
-- **Withheld.** This repo does NOT grant unattended merge authority. Critical Rule 5
-  must be written in its WITHHELD form: nothing merges inline during waves, the
-  Unattended Merge Gate never engages, `merge:on` is NOT honoured (an invocation flag
-  cannot grant authority the repo withholds), and `merge:off` is redundant rather than
-  required. Every PR accumulates for `/batch-merge` or user review. Because there are no
-  session merges, the Morning Summary also OMITS the `### Merged by this session`
-  section — an empty merge table reads as though a merge happened.
-- **Why this is recorded here and not only in the skill file:** `.claude/commands/` is
-  regenerated wholesale on every `skill update`, while this profile is not. Without this
-  block, the next update silently takes the template's default posture (gated
-  self-merge) and re-enables unattended merges on a repo that never granted them. This
-  profile entry is the durable record; the command file is the derived artifact.
+**Gated.** Delegated implementation in normal and prime-directive modes includes merging its in-scope PRs once every Unattended Merge Gate condition is met, then verifying and recording delivery. Honor explicit user holds and actual repository/host restrictions. Set by /project-genesis; flip it by editing both pins.
+
+Owner rule (2026-12-24): no repository requires the owner to merge personally. The only exception is a project that deploys to an app store, or is in production with a user base; this repository is neither today. Forked or outside-contributor PRs still need the owner's approval, and any deploy or release step keeps its own gate.
 
 ## fix-ci Customizations
 - CI config: `.github/workflows/`

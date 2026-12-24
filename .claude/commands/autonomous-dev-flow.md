@@ -319,7 +319,7 @@ Capture results: verdict, findings counts, fixes committed, issues created/close
 
 **If critical findings exist:** Fix them (standard /full-review behavior handles this). Two fix attempts max — after that, flag the PR as "Needs attention" and move on.
 
-**Do NOT merge — Critical Rule 5 withholds merge authority for this repo.** Rule 5 records whether this repo grants unattended merge authority at all; it is the only place that decides, and nothing here overrides it. Because it withholds that authority, the Unattended Merge Gate does not apply: never merge, never `gh pr merge --auto`, never enable GitHub auto-merge, never override branch protection — however clean the verdict is. Leave the PR open, flag it in the session report, and keep working. A clean review is not a reason to revisit that.
+**Merge — or don't — exactly as Critical Rule 5 directs.** Rule 5 records delegated merge authority and actual holds/restrictions for both execution modes; it is the only place that decides, and nothing here overrides it. If rule 5 grants gated self-merge: when the verdict is clean, ALL CI checks pass on the final commit, and ALL review threads are resolved, merge synchronously per repo convention (see `unattended-merge`) without another routine approval, verify the PR reports `MERGED` into the intended base branch (`main` by default), and immediately record the delivered outcome, PR, base, review/check evidence, merge SHA and deferred issue links in the ledger and final session report. For dependent PRs, merge prerequisites first, refresh dependents and recheck their final-head gates. NEVER use `gh pr merge --auto` or GitHub auto-merge — verify the gates first, then merge synchronously. If any gate fails, do NOT merge: flag the PR for the user with the failed gate named and keep working. If rule 5 withholds merge authority, leave the PR open and flag it — a clean review is not a reason to revisit that.
 
 ### Phase 6: Assess, Report, and Continue
 
@@ -327,7 +327,7 @@ Based on /full-review results, classify the PR:
 
 | Verdict | Meaning | Action |
 |---------|---------|--------|
-| Clean | No critical findings, all comments addressed | Edit PR body: `Refs` → `Closes`. Then follow Critical Rule 5: this repo withholds merge authority, so leave the PR open and flag it for user review. Mark the issue done, continue |
+| Clean | No blocking findings, all comments dispositioned with evidence | When acceptance is satisfied, edit PR body: `Refs` → `Closes`. Follow Critical Rule 5: verify all gates, merge and record before marking delivered. An explicit hold or actual restriction leaves the PR ready/open with delivery incomplete, not done |
 | Needs attention | Critical findings or unresolved comments | Keep `Refs` (don't auto-close). Flag for user, continue |
 | Broken | Tests failing after review fixes | Keep `Refs` (don't auto-close). Flag for user, continue |
 
@@ -369,13 +369,22 @@ After all issues are processed (or the queue is exhausted), output final summary
 
 | # | Issue | PR | Review Verdict | Status |
 |---|-------|----|---------------|--------|
-| 1 | #12 — Retry BullMQ consumer | [#45](url) | Approve | Open — ready for you to merge |
+| 1 | #12 — Retry BullMQ consumer | [#45](url) | Approve | Merged (`abc1234`) |
 | 2 | #15 — Medication reconciliation | — | — | Decomposed → #20, #21, #22 |
-| 3 | #20 — Reconciliation data model | [#46](url) | Approve | Open — ready for you to merge |
+| 3 | #20 — Reconciliation data model | [#46](url) | Approve | Merged (`abc1234`) |
 | 4 | #18 — Auth MFA integration tests | [#47](url) | Request Changes | Needs attention |
 
+### Merged by this session
+
+One entry per verified self-merged PR — MANDATORY (Unattended Merge Gate rule 6). Omit the section only when no self-merges were verified; a later hold does not erase earlier merges:
+
+| PR | Issue | Review | Checks | Merge SHA |
+|----|-------|--------|--------|-----------|
+| [#45](url) | #12 — Retry BullMQ consumer | Approve, 0 unresolved | all green | `abc1234` |
+| [#46](url) | #20 — Reconciliation data model | Approve, 0 unresolved | all green | `def5678` |
+
 ### Summary
-- **Open and review-clean:** N PRs (ready for the user to merge)
+- **Merged this session:** N PRs (entries above)
 - **Open / needs attention:** M PRs (details below)
 - **Decomposed:** K issues → L sub-issues created
 - **Skipped:** J issues (reasons below)
@@ -390,7 +399,7 @@ After all issues are processed (or the queue is exhausted), output final summary
 - **#30**: Needs user decision on provider choice
 
 ### Next Steps
-- Review and merge the review-clean PRs — this session merged nothing, because this repo withholds unattended merge authority
+- Audit the merged PRs listed above (each verified `MERGED`, SHA recorded)
 - Address flagged PRs (each names its failed gate)
 - Review created issues for follow-up work
 ```
@@ -425,7 +434,7 @@ This makes the skill **idempotent** — safe to re-run without duplicating work.
 2. **TDD is mandatory** — RED → GREEN → REFACTOR for every issue. No skipping tests. If pure docs/config, note why tests are N/A.
 3. **Branch from main every time** — Never stack branches. Each PR is independently mergeable in any order.
 4. **One confirmation point** — The initial queue approval. Everything after is fully autonomous; the sole sanctioned stop is the cost circuit breaker (see Session Boundaries).
-5. **Self-merge authority for this repo** — NEVER merge, however clean the PR is. This repo does not grant unattended merge authority and the Unattended Merge Gate does not apply here. PRs accumulate for user review — flag each finished PR in the session report and keep working. A clean gate is not permission, because there is no gate to pass.
+5. **Self-merge authority for this repo** — Delegated implementation includes gated synchronous merge and ledger updates in both normal and prime-directive mode. Merge only through the Unattended Merge Gate — /full-review clean + ALL checks green on the final commit + ALL review threads resolved; verify `MERGED` into the intended base branch. No `gh pr merge --auto`, no GitHub auto-merge, no protection overrides, no repeated routine merge approval. Only selected work and necessary prerequisites are covered; unrelated PRs are outside scope. Honor explicit user merge holds and actual repository/host restrictions. Every self-merged PR MUST appear as an entry in the final session report.
 6. **Never block on review findings** — Flag and move on. The user handles flagged PRs during check-ins.
 7. **Two fix attempts max** — If /full-review finds critical issues, fix them. If a second attempt still fails, flag and move on.
 8. **Progress table after every issue** — The user may check in at any time. The table must be current.

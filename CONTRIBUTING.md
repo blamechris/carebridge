@@ -38,9 +38,13 @@ commands, build order, and migration instructions remain in the
    rather than leaving them empty; retain applicable migration and PHI checks.
 5. Complete the required review and checks below. Report pending or unavailable
    validation explicitly and keep the PR draft while required gates remain pending.
-6. Leave the reviewed PR open for human review and merge. This repository withholds
-   unattended merge authority: automation must not merge, enable auto-merge, or
-   bypass branch protections, even when review and CI are clean.
+6. Agents may merge their own in-scope PRs once an independent review
+   (`/full-review`) is clean, every check is green on the final commit and every
+   review thread is resolved; then verify `MERGED` and record the merge SHA.
+   Automation must never enable auto-merge or bypass branch protections. No
+   repository requires the owner to merge personally; forked or outside-contributor
+   PRs still need the owner's approval, and any deploy or release step keeps its
+   own gate.
 
 ## Code conventions
 
@@ -111,5 +115,5 @@ Before merge, complete `/full-review` according to the
 [review workflow](.claude/commands/full-review.md), address review feedback, and
 verify CI on the final commit. Use those linked policy files as the authority;
 this guide creates no new review exceptions. Never claim a review or check passed
-without its evidence. Completing the gates leaves the PR ready for a human to
-merge; it does not grant automation merge authority.
+without its evidence. Once the gates are complete, an agent may merge its own
+in-scope PR as described above; explicit user holds still apply.

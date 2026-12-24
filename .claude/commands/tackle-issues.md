@@ -16,7 +16,7 @@ Composes `/autonomous-dev-flow` logic internally but adds multi-wave retry with 
   - If empty, auto-detect: scan open issues and order by this repo's priority labels — `bug` → `from-review` → `enhancement`, with `p1` → `p2` → `p3` breaking ties where present
   - Options: `max:N` (default 20, hard cap 30), `sort:created-asc` (default) or `sort:created-desc`
   - `waves:N` (default 3, max 4) — maximum retry waves
-  - `merge:off` — disable the Unattended Merge Gate for this run; PRs accumulate for `/batch-merge`. Default is whatever Critical Rule 5 records for this repo; rule 5 withholds merge authority here, so this flag is redundant and `merge:on` is not honoured
+  - `merge:off` — disable the Unattended Merge Gate for this run; PRs accumulate for `/batch-merge`. Default is whatever Critical Rule 5 records for this repo; where rule 5 withholds merge authority this flag is redundant and `merge:on` is not honoured
 
 ## Instructions
 
@@ -74,7 +74,7 @@ BRANCH_PREFIX_RE="^(feat|fix|refactor|chore|docs|test|style|perf)/"
 Parse `$ARGUMENTS` — same as `/autonomous-dev-flow` but with higher defaults:
 - `max` defaults to 20, hard cap 30
 - `waves` defaults to 3, max 4
-- self-merge follows Critical Rule 5 for this repo — which withholds it, so nothing this session produces is merged by the session and no flag can change that
+- self-merge follows Critical Rule 5 for this repo (`merge:off` can disable it for a run, but no flag can enable it where rule 5 withholds it)
 
 Build the initial queue using the same logic as `/autonomous-dev-flow` Phase 0:
 - Fetch issues by label, milestone, explicit list, or auto-detect
@@ -98,7 +98,7 @@ Display the marathon queue:
 | — | #16 — Refactor the auth session store | enhancement | Assigned to @user (skipped) |
 
 **Mode:** Unattended marathon (up to {W} waves)
-**Self-merge:** Withheld by this repo (per Critical Rule 5) — every PR is left open for review
+**Self-merge:** Unattended Merge Gate ON per Critical Rule 5 (`merge:off` disables it for a run)
 **Estimated scope:** {N} issues × {W} max waves
 
 Start marathon session?
@@ -154,7 +154,7 @@ From `MASTER_LOG`, gather issues where the latest attempt was not `Done`:
 
 | Status | Meaning | Retry? |
 |--------|---------|--------|
-| Done | Review-clean and left open — this repo's Critical Rule 5 withholds merge authority, so "Done" never means merged by the session | No — skip in future waves |
+| Done | PR verified merged through the Unattended Merge Gate and delivery recorded | No — skip in future waves |
 | Retry | Tests failing or review found critical issues | Yes — re-attempt |
 | Flagged | 2 fix attempts failed in a wave | Yes — with different strategy |
 | Skipped | Non-automatable (blocked, no criteria, etc.) | No — genuinely blocked |
@@ -183,7 +183,7 @@ gh pr list --state merged --json number,headRefName,mergedAt --limit 30 \
     '[.[] | select(.mergedAt > $start) | select(.headRefName | test($prefix))]'
 ```
 
-Note merged PRs. Because this repo withholds session merge authority, every hit here is a merge the **user** performed. If a merged PR's issue is in the retry queue, remove it — the user handled it.
+Note merged PRs. If a merged PR's issue is in the retry queue, remove it — the user handled it.
 
 #### 2d. Clean Up Failed Branches
 
@@ -291,15 +291,13 @@ After each wave, check for convergence BEFORE entering the next wave:
 
 ### Phase 5: Merge Accounting
 
-Critical Rule 5 withholds merge authority for this repo, so **nothing merges inline during waves**: the Unattended Merge Gate does not apply, and every review-clean PR is left open for the user. This phase is accounting only, and it accounts for the **whole marathon, across every wave** — with per-wave session restarts, the last wave's memory is not the session's history:
+Where Critical Rule 5 grants gated self-merge, merging happens **inline during waves** via the Unattended Merge Gate (see `unattended-merge`): a PR self-merges the moment /full-review is clean, ALL CI checks pass on the final commit, and ALL review threads are resolved — no `gh pr merge --auto`, no human pause, and the merge is verified `MERGED` before moving on. This unblocks dependent queue items mid-marathon. Where rule 5 withholds it, nothing merges inline and every finished PR is left open for review. This phase is accounting only, and it accounts for the **whole marathon, across every wave** — with per-wave session restarts, the last wave's memory is not the session's history:
 
-1. Collect every PR the marathon left open, **across all waves** — aggregate the ledger's per-wave tables (an on-demand-allowed ledger read; see Session Boundaries) so the Morning Summary covers waves the current segment never saw
-2. Any PR that passed review but failed a later gate (e.g. CI red after the last push) is listed under Needs Attention with the failed gate named
-3. Record any merges the **user** performed mid-marathon (from the Phase 2c scan) so the summary distinguishes them from the session's own output — the session merged nothing
-4. Because rule 5 withholds merge authority for this repo, no self-merges happened; note in the summary:
-```
-**Ready to merge:** Run `/batch-merge {PR_NUMS}` to merge completed PRs.
-```
+1. Collect every PR merged by the session **across all waves** — aggregate the ledger's per-wave "Merged this wave" tables (an on-demand-allowed ledger read; see Session Boundaries), and each merged PR MUST appear as an entry in the Morning Summary's "Merged by this session" table
+2. Any PR that passed review but failed a later gate (e.g. CI red at merge time) stays open — list it under Needs Attention with the failed gate named
+3. Record any merges the **user** performed mid-marathon (from the Phase 2c scan) so the summary distinguishes them from the session's own output
+4. For ready/open PRs under `merge:off` or a restriction in Critical Rule 5, name the precise hold and who can resolve it. Preserve any earlier verified merges in the report. Use `/batch-merge {PR_NUMS}` only after its caller has authority; a clean PR does not override a hold.
+
 
 ### Phase 6: Morning Summary
 
@@ -318,7 +316,7 @@ Output a comprehensive summary designed for the user to read when they return. T
 | Metric | Count |
 |--------|-------|
 | Issues attempted | {N} |
-| PRs open and review-clean (ready to merge) | {M} |
+| PRs merged by this session (entries below) | {M} |
 | PRs open (needs attention) | {K} |
 | Issues decomposed | {D} → {S} sub-issues |
 | Issues blocked (auto) | {B} |
@@ -330,10 +328,20 @@ Output a comprehensive summary designed for the user to read when they return. T
 
 | Issue | PR | Wave | Review | Status |
 |-------|-----|------|--------|--------|
-| #12 — Retry BullMQ consumer | [#45](url) | W1 | Approve | Open — ready for you to merge |
-| #20 — Reconciliation data model | [#46](url) | W1→W2 | Approve | Open — ready for you to merge (fixed in W2) |
+| #12 — Retry BullMQ consumer | [#45](url) | W1 | Approve | Merged (`abc1234`) |
+| #20 — Reconciliation data model | [#46](url) | W1→W2 | Approve | Merged (`def5678`, fixed in W2) |
 | #18 — Auth MFA tests | [#47](url) | W1 | Request Changes | Needs attention |
-| #21 — Reconciliation portal view | [#48](url) | W1 | Approve | Open — ready for you to merge |
+| #21 — Reconciliation portal view | [#48](url) | W1 | Approve | Merged (`9abcdef`) |
+
+### Merged by this session
+
+One entry per verified self-merged PR — MANDATORY (Unattended Merge Gate rule 6). Omit the section only when no self-merges were verified; a later hold does not erase earlier merges:
+
+| PR | Issue | Review | Checks | Merge SHA |
+|----|-------|--------|--------|-----------|
+| [#45](url) | #12 — Retry BullMQ consumer | Approve, 0 unresolved | all green | `abc1234` |
+| [#46](url) | #20 — Reconciliation data model | Approve, 0 unresolved | all green | `def5678` |
+| [#48](url) | #21 — Reconciliation portal view | Approve, 0 unresolved | all green | `9abcdef` |
 
 ### Needs Attention ({K} PRs)
 
@@ -366,7 +374,7 @@ These issues could not be implemented after {W} waves. Each has a detailed comme
 
 ### Next Steps
 
-1. **Merge the review-clean PRs:** `/batch-merge {PR_NUMS}` — this repo withholds unattended merge authority, so the session merged nothing
+1. **Audit merged PRs:** review the "Merged by this session" entries (or `/batch-merge {PR_NUMS}` if `merge:off` left PRs open)
 2. **Review flagged PRs:** {list with specific issues to check}
 3. **Address blocked issues:** {list with recommendations}
 4. **New issues created:** {list of sub-issues or follow-up issues}
@@ -397,14 +405,14 @@ This makes the skill **idempotent** — safe to re-run without duplicating work.
 2. **TDD is mandatory** — RED → GREEN → REFACTOR for every issue, every wave. No skipping tests.
 3. **Branch from main every time** — Never stack branches. Fresh branch for every attempt, including retries.
 4. **One confirmation point** — The initial marathon queue approval. Everything after — including all waves and retries — is fully autonomous; the sole sanctioned stop besides convergence is the per-wave cost circuit breaker (see Session Boundaries and the Session Ledger).
-5. **Self-merge authority for this repo** — NEVER merge, however clean the PR is. This repo does not grant unattended merge authority, so the Unattended Merge Gate does not apply here and `merge:on` is NOT honoured — an invocation flag cannot grant authority the repo withholds. Every PR accumulates for `/batch-merge` or user review, so `merge:off` is redundant here rather than required.
+5. **Self-merge authority for this repo** — Delegated implementation includes gated synchronous merge and ledger updates in both normal and prime-directive mode. Merge only through the Unattended Merge Gate — /full-review clean + ALL checks green on the final commit + ALL review threads resolved; verify `MERGED` into the intended base branch. No `gh pr merge --auto`, no GitHub auto-merge, no protection overrides, no repeated routine merge approval. Only selected work and necessary prerequisites are covered; unrelated PRs are outside scope. Honor explicit user merge holds and actual repository/host restrictions. Honor `merge:off` as an explicit run hold. Every self-merged PR MUST appear as an entry in the Morning Summary.
 6. **Clean up failed attempts** — Close old PRs and delete old branches before retrying. Don't leave orphaned PRs.
 7. **Escalate strategy across waves** — Wave 1: standard approach. Wave 2: fresh context + address failures. Wave 3: alternative approach + scope reduction. Don't repeat the same failing approach.
 8. **Converge, don't loop forever** — If a wave produces zero new completions, stop. Further waves won't help.
 9. **Progress table after every issue** — The user may check in at any time. The table must show wave context.
 10. **Respect the hard cap** — Max 30 issues across all waves (including sub-issues from decomposition). Refuse larger queues.
 11. **Resume from GitHub state** — GitHub is the source of truth for issue/PR status; detect wave progress from closed/open PR counts per issue. The ledger and handoff note are seeds, never a second source of truth.
-12. **Compose existing skills** — `/full-review` is called as-is. Critical Rule 5 withholds self-merge here, so the Unattended Merge Gate (`unattended-merge`) never engages and `/batch-merge` handles every leftover PR. Don't reinvent their logic.
+12. **Compose existing skills** — `/full-review` is called as-is. Where Critical Rule 5 grants self-merge, the Unattended Merge Gate (`unattended-merge`) governs it; `/batch-merge` handles leftovers under `merge:off` or where rule 5 withholds merge authority. Don't reinvent their logic.
 13. **Decompose in Wave 1 only** — Oversized-issue decomposition happens once. Retries work on the sub-issues, not the parent.
 14. **Comment on blocked issues** — Every issue that fails all waves gets a detailed GitHub comment with what was tried and why it failed.
 15. **Pre-Skill Checkpoint** — Re-read CLAUDE.md and skill files before running `/full-review` in every wave.
