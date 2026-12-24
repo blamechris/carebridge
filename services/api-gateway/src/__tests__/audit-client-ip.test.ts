@@ -80,6 +80,7 @@ vi.mock("@carebridge/db-schema", () => ({
   careTeamMembers: { id: "care_team_members.id" },
   careTeamAssignments: { id: "care_team_assignments.id" },
   emergencyAccess: { id: "emergency_access.id" },
+  patients: { id: "patients.id" },
   familyRelationships: {
     caregiver_id: "family_relationships.caregiver_id",
     patient_id: "family_relationships.patient_id",

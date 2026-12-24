@@ -187,6 +187,12 @@ export async function findActiveFamilyRelationship(
   };
 }
 
+function roleNotPermittedMessage(role: string): string {
+  return role === "family_caregiver"
+    ? "Caregivers cannot perform this operation"
+    : "Access denied: role not permitted to perform this operation";
+}
+
 /**
  * Decide whether `user` may use `rule` on `patientId`. Never throws for a
  * denial — callers choose the error surface (`enforcePatientAccess` for
@@ -202,7 +208,7 @@ export async function checkPatientAccess(
     return {
       allowed: false,
       reason: "role_not_permitted",
-      message: "Access denied: role not permitted to perform this operation",
+      message: roleNotPermittedMessage(user.role),
     };
   }
 
@@ -303,10 +309,13 @@ export async function enforcePatientAccess(
 export function enforceRolePermission(
   user: AccessUser,
   permission: Permission,
-  message = "Access denied: role not permitted to perform this operation",
+  message?: string,
 ): void {
   if (!hasPermission(user as User, permission)) {
-    throw new TRPCError({ code: "FORBIDDEN", message });
+    throw new TRPCError({
+      code: "FORBIDDEN",
+      message: message ?? roleNotPermittedMessage(user.role),
+    });
   }
 }
 

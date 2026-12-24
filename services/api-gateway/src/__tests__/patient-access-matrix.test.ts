@@ -576,8 +576,8 @@ const NOT_PATIENT_SCOPED = new Set([
   "notes.templates.get",
   "aiOversight.flags.getAllOpen", // scoped to the caller's patients; covered below
   "scheduling.appointments.listByProvider",
-  "scheduling.appointments.availability",
-  "scheduling.appointments.setProviderSchedule",
+  "scheduling.schedule.availability",
+  "scheduling.schedule.setProviderSchedule",
   "epicSync.listSyncErrors",
   "emergencyAccess.revoke",
   "emergencyAccess.listAll",
