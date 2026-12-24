@@ -89,11 +89,12 @@ describe("beginLaunch → completeLaunch (#392)", () => {
     const url = new URL(authorizeUrl);
     expect(url.searchParams.get("launch")).toBe("ehr-launch-token");
     expect(url.searchParams.get("state")).toBe(state);
-    expect(url.searchParams.get("aud")).toBe(ISS);
+    expect(url.searchParams.get("aud")).toBe(ISS.replace(/\/+$/, ""));
     expect(url.searchParams.get("code_challenge_method")).toBe("S256");
 
     const persisted = await store.get(state);
     expect(persisted?.userId).toBe(USER_ID);
+    expect(persisted?.iss).toBe(ISS.replace(/\/+$/, ""));
     expect(persisted?.codeVerifier).toMatch(/^[A-Za-z0-9_-]+$/);
     expect(persisted?.launchToken).toBe("ehr-launch-token");
   });
@@ -367,5 +368,30 @@ describe("beginLaunch → completeLaunch (#392)", () => {
     expect(await store.get("abc")).not.toBeNull();
     now += 11_000; // 11s later — past TTL
     expect(await store.get("abc")).toBeNull();
+  });
+});
+
+describe("issuer spelling (#392)", () => {
+  it("uses the normalised issuer for discovery, aud and the stored iss", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(smartConfigResponse());
+    const store = new InMemoryLaunchStateStore();
+    const { authorizeUrl, state } = await beginLaunch(
+      {
+        iss: "HTTPS://FHIR.epic.com/interconnect-fhir-oauth/api/FHIR/R4/",
+        userId: USER_ID,
+        redirectUri: REDIRECT_URI,
+        clientId: CLIENT_ID,
+        postLaunchRedirect: "/",
+        fetchImpl: fetchMock,
+        issuerPolicy: POLICY,
+      },
+      store,
+    );
+    const normalised = "https://fhir.epic.com/interconnect-fhir-oauth/api/FHIR/R4";
+    expect(fetchMock.mock.calls[0]![0]).toBe(
+      `${normalised}/.well-known/smart-configuration`,
+    );
+    expect(new URL(authorizeUrl).searchParams.get("aud")).toBe(normalised);
+    expect((await store.get(state))?.iss).toBe(normalised);
   });
 });

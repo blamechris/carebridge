@@ -17,6 +17,7 @@ import {
   isAllowedEndpoint,
   isAllowedIssuer,
   loadIssuerPolicy,
+  normalizeIssuer,
   UnsupportedIssuerError,
   type IssuerPolicy,
 } from "../issuer.js";
@@ -85,13 +86,14 @@ export async function beginLaunch(
   store: LaunchStateStore,
 ): Promise<BeginLaunchResult> {
   const policy = args.issuerPolicy ?? loadIssuerPolicy();
-  if (!isAllowedIssuer(args.iss, policy)) throw new UnsupportedIssuerError();
-  const smart = await fetchSmartConfiguration(args.iss, args.fetchImpl, {
+  const iss = normalizeIssuer(args.iss);
+  if (!iss || !isAllowedIssuer(iss, policy)) throw new UnsupportedIssuerError();
+  const smart = await fetchSmartConfiguration(iss, args.fetchImpl, {
     policy,
   });
   if (!smart.authorization_endpoint) {
     throw new Error(
-      `SMART configuration at ${args.iss} is missing authorization_endpoint — ` +
+      `SMART configuration at ${iss} is missing authorization_endpoint — ` +
         "App Launch requires the OAuth authorize URL",
     );
   }
@@ -114,14 +116,14 @@ export async function beginLaunch(
     redirectUri: args.redirectUri,
     scopes,
     state,
-    aud: args.iss,
+    aud: iss,
     codeChallenge: pkce.codeChallenge,
     launch: args.launch,
   });
 
   const launchState: LaunchState = {
     codeVerifier: pkce.codeVerifier,
-    iss: args.iss,
+    iss,
     tokenUrl: smart.token_endpoint,
     authorizeUrl: authorizationEndpoint,
     userId: args.userId,
@@ -133,7 +135,7 @@ export async function beginLaunch(
 
   log.info("Epic App Launch initiated", {
     userId: args.userId,
-    iss: args.iss,
+    iss,
     isEhrLaunch: Boolean(args.launch),
   });
 

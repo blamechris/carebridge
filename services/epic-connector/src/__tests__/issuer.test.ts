@@ -1,7 +1,13 @@
 /**
  * Unit tests for the Epic launch issuer / endpoint allow-list.
  */
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+
+const warn = vi.hoisted(() => vi.fn());
+vi.mock("@carebridge/logger", () => ({
+  createLogger: () => ({ info: vi.fn(), warn, error: vi.fn(), debug: vi.fn() }),
+}));
+
 import {
   isAllowedEndpoint,
   isAllowedIssuer,
@@ -91,6 +97,12 @@ describe("normalizeIssuer", () => {
       "https://fhir.example.com/a/b",
     );
   });
+  it("rejects an empty query or fragment and surrounding whitespace", () => {
+    expect(normalizeIssuer("https://fhir.example.com/a?")).toBeNull();
+    expect(normalizeIssuer("https://fhir.example.com/a#")).toBeNull();
+    expect(normalizeIssuer("https://fhir.example.com/a ")).toBeNull();
+    expect(normalizeIssuer(" https://fhir.example.com/a")).toBeNull();
+  });
   it("rejects other schemes", () => {
     expect(normalizeIssuer("ftp://fhir.example.com/a")).toBeNull();
   });
@@ -101,6 +113,19 @@ describe("isAllowedEndpoint", () => {
   it("accepts the issuer origin and listed endpoint origins", () => {
     expect(isAllowedEndpoint("https://fhir.example.com/oauth2/token", BASE, policy)).toBe(true);
     expect(isAllowedEndpoint("https://auth.example.net/token", BASE, policy)).toBe(true);
+  });
+  it("accepts only the launched issuer's origin, not another configured issuer's", () => {
+    const A = "https://a.example.org/R4";
+    const B = "https://b.example.org/R4";
+    const two = policyFor({ EPIC_FHIR_BASE_URL: A, EPIC_ALLOWED_ISSUERS: B });
+    expect(isAllowedEndpoint("https://b.example.org/token", A, two)).toBe(false);
+    expect(isAllowedEndpoint("https://b.example.org/token", B, two)).toBe(true);
+    const listed = policyFor({
+      EPIC_FHIR_BASE_URL: A,
+      EPIC_ALLOWED_ISSUERS: B,
+      EPIC_ALLOWED_ENDPOINT_ORIGINS: "https://b.example.org",
+    });
+    expect(isAllowedEndpoint("https://b.example.org/token", A, listed)).toBe(true);
   });
   it("rejects other origins, http and userinfo", () => {
     expect(isAllowedEndpoint("https://elsewhere.example.org/token", BASE, policy)).toBe(false);
@@ -114,5 +139,39 @@ describe("isAllowedEndpoint", () => {
     expect(isAllowedEndpoint("http://localhost:8080/token", local, dev)).toBe(true);
     const prod = policyFor({ EPIC_ALLOWED_ISSUERS: local, NODE_ENV: "production" });
     expect(isAllowedEndpoint("http://localhost:8080/token", local, prod)).toBe(false);
+  });
+});
+
+describe("loadIssuerPolicy configuration entries", () => {
+  it("ignores and reports endpoint origin entries that carry a path, query or fragment", () => {
+    warn.mockClear();
+    const p = policyFor({
+      EPIC_ALLOWED_ENDPOINT_ORIGINS:
+        "https://p.example.net/auth,https://q.example.net/?x=1,https://r.example.net/#f,https://ok.example.net/",
+    });
+    expect(p.allowedEndpointOrigins).toEqual(["https://ok.example.net"]);
+    expect(warn).toHaveBeenCalledTimes(3);
+    expect(warn.mock.calls[0]![1]).toEqual({
+      variable: "EPIC_ALLOWED_ENDPOINT_ORIGINS",
+      entry: "https://p.example.net/auth",
+    });
+    // Same entries again: not reported twice in one process.
+    policyFor({ EPIC_ALLOWED_ENDPOINT_ORIGINS: "https://p.example.net/auth" });
+    expect(warn).toHaveBeenCalledTimes(3);
+  });
+  it("ignores and reports issuer entries that cannot be normalised", () => {
+    warn.mockClear();
+    const p = policyFor({
+      EPIC_ALLOWED_ISSUERS: "https://i.example.org/R4?x=1,not a url,https://good.example.org/R4",
+    });
+    expect(p.allowedIssuers).toEqual([
+      "https://fhir.example.com/api/FHIR/R4",
+      "https://good.example.org/R4",
+    ]);
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(warn.mock.calls[0]![1]).toEqual({
+      variable: "EPIC_ALLOWED_ISSUERS",
+      entry: "https://i.example.org/R4?x=1",
+    });
   });
 });

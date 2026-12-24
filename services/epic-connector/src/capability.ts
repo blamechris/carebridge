@@ -16,6 +16,7 @@ import {
   isAllowedEndpoint,
   isAllowedIssuer,
   loadIssuerPolicy,
+  normalizeIssuer,
   UnsupportedIssuerError,
   type IssuerPolicy,
 } from "./issuer.js";
@@ -107,10 +108,11 @@ export async function fetchSmartConfiguration(
   options: DiscoveryOptions = {},
 ): Promise<SmartConfiguration> {
   const policy = options.policy ?? loadIssuerPolicy();
-  if (!isAllowedIssuer(fhirBaseUrl, policy)) {
+  const issuer = normalizeIssuer(fhirBaseUrl);
+  if (!issuer || !isAllowedIssuer(issuer, policy)) {
     throw new UnsupportedIssuerError();
   }
-  const url = smartConfigurationUrl(fhirBaseUrl);
+  const url = smartConfigurationUrl(issuer);
   const response = await fetchImpl(url, {
     method: "GET",
     headers: { Accept: "application/json" },
@@ -144,7 +146,7 @@ export async function fetchSmartConfiguration(
     if (
       endpoint !== undefined &&
       (typeof endpoint !== "string" ||
-        !isAllowedEndpoint(endpoint, fhirBaseUrl, policy))
+        !isAllowedEndpoint(endpoint, issuer, policy))
     ) {
       throw new Error(
         `SMART configuration at ${url} advertises an endpoint outside the configured origins`,

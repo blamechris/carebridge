@@ -4,14 +4,17 @@
  * A launch only proceeds for an `iss` that matches one of the issuers the
  * deployment is configured for: `EPIC_FHIR_BASE_URL` plus the optional
  * comma-separated `EPIC_ALLOWED_ISSUERS`. Endpoints advertised by the
- * discovery document must be https and sit on the issuer's origin, the
- * origin of another configured issuer, or an origin listed in
- * `EPIC_ALLOWED_ENDPOINT_ORIGINS`.
+ * discovery document must be https and sit on the launched issuer's own
+ * origin or on an origin listed in `EPIC_ALLOWED_ENDPOINT_ORIGINS`. The
+ * origin of one configured issuer does not extend to another's launch.
  *
  * `http://localhost` and `http://127.0.0.1` are accepted for local sandbox
  * testing, only when explicitly listed and only outside production.
  */
+import { createLogger } from "@carebridge/logger";
 import { EPIC_SANDBOX_FHIR_BASE_URL } from "./config.js";
+
+const log = createLogger("epic-issuer");
 
 export interface IssuerPolicy {
   /** Normalised issuers the deployment is configured for. */
@@ -47,11 +50,18 @@ function isLocalHttp(url: URL): boolean {
 /**
  * Canonical form of an issuer URL: lower-case host, default port removed,
  * trailing slashes dropped. Returns null for anything that is not a plain
- * http(s) URL without userinfo, query or fragment.
+ * http(s) URL without userinfo, query or fragment, including a raw value
+ * with surrounding whitespace or an empty `?` / `#`.
  */
 export function normalizeIssuer(value: string): string | null {
-  const url = parseUrl(value);
-  if (!url) return null;
+  if (value !== value.trim()) return null;
+  if (value.includes("?") || value.includes("#")) return null;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
   if (url.protocol !== "https:" && url.protocol !== "http:") return null;
   if (url.username || url.password) return null;
   if (url.search || url.hash) return null;
@@ -66,20 +76,47 @@ function splitList(value: string | undefined): string[] {
     .filter(Boolean);
 }
 
+const warnedEntries = new Set<string>();
+
+/** Log each ignored configuration entry once per process. */
+function warnIgnored(variable: string, entry: string): void {
+  const key = `${variable}\u0000${entry}`;
+  if (warnedEntries.has(key)) return;
+  warnedEntries.add(key);
+  log.warn("Ignoring invalid Epic launch configuration entry", {
+    variable,
+    entry,
+  });
+}
+
+/** Origin of a bare-origin entry (no path beyond "/", query or fragment), else null. */
+function parseOriginEntry(value: string): string | null {
+  if (value.includes("?") || value.includes("#")) return null;
+  const url = parseUrl(value);
+  if (!url || url.username || url.password) return null;
+  if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+  if (url.pathname !== "/") return null;
+  return url.origin;
+}
+
 /** Build the policy from process env (EPIC_FHIR_BASE_URL falls back to the sandbox, as in config). */
 export function loadIssuerPolicy(
   env: NodeJS.ProcessEnv = process.env,
 ): IssuerPolicy {
-  const issuers = [
-    env.EPIC_FHIR_BASE_URL || EPIC_SANDBOX_FHIR_BASE_URL,
-    ...splitList(env.EPIC_ALLOWED_ISSUERS),
-  ]
-    .map(normalizeIssuer)
-    .filter((v): v is string => v !== null);
-  const origins = splitList(env.EPIC_ALLOWED_ENDPOINT_ORIGINS)
-    .map((v) => parseUrl(v))
-    .filter((u): u is URL => u !== null && !u.username && !u.password)
-    .map((u) => u.origin);
+  const issuers: string[] = [
+    normalizeIssuer(env.EPIC_FHIR_BASE_URL || EPIC_SANDBOX_FHIR_BASE_URL),
+  ].filter((v): v is string => v !== null);
+  for (const entry of splitList(env.EPIC_ALLOWED_ISSUERS)) {
+    const normalized = normalizeIssuer(entry);
+    if (normalized) issuers.push(normalized);
+    else warnIgnored("EPIC_ALLOWED_ISSUERS", entry);
+  }
+  const origins: string[] = [];
+  for (const entry of splitList(env.EPIC_ALLOWED_ENDPOINT_ORIGINS)) {
+    const origin = parseOriginEntry(entry);
+    if (origin) origins.push(origin);
+    else warnIgnored("EPIC_ALLOWED_ENDPOINT_ORIGINS", entry);
+  }
   return {
     allowedIssuers: [...new Set(issuers)],
     allowedEndpointOrigins: [...new Set(origins)],
@@ -100,8 +137,8 @@ export function isAllowedIssuer(iss: string, policy: IssuerPolicy): boolean {
 
 /**
  * True when a discovery-document endpoint is https (or the local http
- * exception) and its origin is the issuer's, a configured issuer's, or a
- * configured endpoint origin.
+ * exception) and its origin is the launched issuer's own or a configured
+ * endpoint origin.
  */
 export function isAllowedEndpoint(
   endpoint: string,
@@ -119,9 +156,5 @@ export function isAllowedEndpoint(
   const origins = new Set<string>(policy.allowedEndpointOrigins);
   const issuerUrl = parseUrl(iss);
   if (issuerUrl) origins.add(issuerUrl.origin);
-  for (const allowed of policy.allowedIssuers) {
-    const u = parseUrl(allowed);
-    if (u) origins.add(u.origin);
-  }
   return origins.has(url.origin);
 }

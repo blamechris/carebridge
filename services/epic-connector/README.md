@@ -91,15 +91,15 @@ outbound request.
 | --- | --- | --- |
 | `EPIC_FHIR_BASE_URL` | Epic sandbox base | Always an allowed issuer. |
 | `EPIC_ALLOWED_ISSUERS` | empty | Comma-separated additional issuers. |
-| `EPIC_ALLOWED_ENDPOINT_ORIGINS` | empty | Comma-separated origins, besides those of the allowed issuers, that `authorization_endpoint` / `token_endpoint` may use. |
+| `EPIC_ALLOWED_ENDPOINT_ORIGINS` | empty | Comma-separated origins (no path, query or fragment) that `authorization_endpoint` / `token_endpoint` may use, in addition to the launched issuer's own origin. An origin of one configured issuer does not apply to another's launch. |
 
 Issuers are compared after normalisation (lower-case host, default port
 removed, trailing slash ignored); URLs with userinfo, query or fragment do not
-match. Issuers and discovery endpoints must be https. `http://localhost` and
+match; entries in either list that do not qualify are ignored and reported once in the log. Issuers and discovery endpoints must be https. `http://localhost` and
 `http://127.0.0.1` are accepted when explicitly listed and `NODE_ENV` is not
 `production`.
 
-Discovery uses a 5 s time bound, does not follow redirects, and reads at most
+Discovery uses a 5 s time bound, does not follow redirects (a discovery URL that answers with a redirect fails, so the configured issuer must be the final URL), and reads at most
 64 KB of JSON. The token request uses a 10 s bound and does not follow
 redirects. Any discovery or token failure is answered
 `502 {"error":"Epic launch failed"}`; details go to the server log only.
