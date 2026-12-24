@@ -210,6 +210,13 @@ a {
   min-width: 0;
 }
 
+/* The sidebar renders only for a signed-in user. Without it (the sign-in
+   page, or while the session is restored) the content takes the full width
+   instead of keeping an empty sidebar-width gutter on the left. */
+.app-layout:not(:has(.sidebar)) > .main-content {
+  margin-left: 0;
+}
+
 /* ───── Page Header ───── */
 
 .page-header {
