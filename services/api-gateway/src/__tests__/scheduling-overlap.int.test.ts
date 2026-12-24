@@ -20,7 +20,8 @@ const { cancelReminders, scheduleReminders } = vi.hoisted(() => ({
 vi.mock("@carebridge/scheduling", () => ({ cancelReminders, scheduleReminders }));
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
-const date = "2030-01-02";
+// A UTC calendar day 30 days ahead, so bookings are never in the past.
+const date = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 const timestamp = (time: string) => `${date}T${time}:00.000Z`;
 
 describe.skipIf(!testDatabaseUrl)("scheduling overlap with persisted appointments (#1346)", () => {
@@ -119,17 +120,14 @@ describe.skipIf(!testDatabaseUrl)("scheduling overlap with persisted appointment
     }
   });
 
-  const book = (start: string, end: string) =>
+  const bookRaw = (startTime: string, endTime: string) =>
     app.inject({
       method: "POST",
       url: "/trpc/appointments.create",
-      payload: {
-        providerId,
-        appointmentType: "follow_up",
-        startTime: timestamp(start),
-        endTime: timestamp(end),
-      },
+      payload: { providerId, appointmentType: "follow_up", startTime, endTime },
     });
+
+  const book = (start: string, end: string) => bookRaw(timestamp(start), timestamp(end));
 
   const move = (id: string, start: string, end: string) =>
     app.inject({
@@ -203,5 +201,32 @@ describe.skipIf(!testDatabaseUrl)("scheduling overlap with persisted appointment
     expect(conflict?.json().error.data.code).toBe("CONFLICT");
     expect(await persisted()).toHaveLength(1);
     expect(scheduleReminders).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores a stored row whose times are not in the canonical form", async () => {
+    const now = new Date().toISOString();
+    await getDb().insert(appointments).values({
+      id: randomUUID(),
+      patient_id: patientId,
+      provider_id: providerId,
+      appointment_type: "follow_up",
+      start_time: timestamp("10:00"),
+      end_time: "9999",
+      status: "scheduled",
+      created_at: now,
+      updated_at: now,
+    });
+
+    expect((await book("10:00", "10:30")).statusCode).toBe(200);
+  });
+
+  it("compares an input with an offset using its UTC value", async () => {
+    expect((await book("10:00", "10:30")).statusCode).toBe(200);
+
+    // 12:00-12:30 at +02:00 is 10:00-10:30 UTC.
+    const conflict = await bookRaw(`${date}T12:00:00+02:00`, `${date}T12:30:00+02:00`);
+    expect(conflict.statusCode).toBe(409);
+    expect(conflict.json().error.data.code).toBe("CONFLICT");
+    expect(await persisted()).toHaveLength(1);
   });
 });

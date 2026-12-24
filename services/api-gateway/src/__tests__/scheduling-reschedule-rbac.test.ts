@@ -22,9 +22,19 @@ const APPOINTMENT_ID = "cccc3333-3333-4333-8333-333333333333";
 
 const RESCHEDULE_INPUT = {
   appointmentId: APPOINTMENT_ID,
-  newStartTime: "2026-05-10T15:00:00.000Z",
-  newEndTime: "2026-05-10T15:30:00.000Z",
+  newStartTime: "2099-05-10T15:00:00.000Z",
+  newEndTime: "2099-05-10T15:30:00.000Z",
   reason: "Rescheduled",
+};
+
+// The stored-time guard's pattern, written out independently of the router.
+const CANONICAL_PATTERN = "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$";
+
+type Predicate = { op: string; args?: Predicate[]; col?: unknown; val?: unknown; values?: unknown[] };
+const flatten = (predicate: unknown): Predicate[] => {
+  const p = predicate as Predicate | undefined;
+  if (!p) return [];
+  return p.op === "and" ? (p.args ?? []).flatMap(flatten) : [p];
 };
 
 const mocks = vi.hoisted(() => {
@@ -34,6 +44,8 @@ const mocks = vi.hoisted(() => {
     queue: [],
     default: [],
   };
+  // Every predicate handed to `.where`, in call order.
+  const wheres: unknown[] = [];
   function nextResult(): unknown[] {
     if (state.queue.length > 0) return state.queue.shift()!;
     return state.default;
@@ -43,7 +55,8 @@ const mocks = vi.hoisted(() => {
     const chain: Record<string, unknown> = {};
     chain.from = fn(() => chain);
     chain.innerJoin = fn(() => chain);
-    chain.where = fn(() => {
+    chain.where = fn((predicate: unknown) => {
+      wheres.push(predicate);
       const result: Record<string | symbol, unknown> = {
         orderBy: fn(async () => nextResult()),
         limit: fn(async () => nextResult()),
@@ -79,6 +92,7 @@ const mocks = vi.hoisted(() => {
 
   return {
     state,
+    wheres,
     makeSelectChain,
     insertFn,
     updateFn,
@@ -144,7 +158,12 @@ vi.mock("drizzle-orm", () => ({
   lte: (col: unknown, val: unknown) => ({ op: "lte", col, val }),
   ne: (col: unknown, val: unknown) => ({ op: "ne", col, val }),
   desc: (col: unknown) => ({ op: "desc", col }),
-  sql: vi.fn(),
+  sql: (strings: TemplateStringsArray, ...values: unknown[]) => ({
+    op: "sql",
+    text: strings.join("?"),
+    values,
+  }),
+  getTableColumns: () => ({}),
 }));
 
 vi.mock("@carebridge/scheduling", () => ({
@@ -291,9 +310,28 @@ describe("schedulingRbacRouter.appointments.reschedule — atomic reschedule (#8
   it.each([
     ["a start that is not a date-time", { newStartTime: "next week" }],
     ["an end that is not a date-time", { newEndTime: "soon" }],
-    ["an end equal to the start", { newEndTime: "2026-05-10T15:00:00.000Z" }],
-    ["an end before the start", { newEndTime: "2026-05-10T14:00:00.000Z" }],
-    ["a duration over 8 hours", { newEndTime: "2026-05-11T15:00:00.000Z" }],
+    ["an end equal to the start", { newEndTime: "2099-05-10T15:00:00.000Z" }],
+    ["an end before the start", { newEndTime: "2099-05-10T14:00:00.000Z" }],
+    ["a duration over 8 hours", { newEndTime: "2099-05-11T15:00:00.000Z" }],
+    ["a duration of 8 hours and 1 minute", { newEndTime: "2099-05-10T23:01:00.000Z" }],
+    ["an end without an offset", { newEndTime: "2099-05-10T15:30:00" }],
+    ["an offset outside the valid range", { newStartTime: "2099-05-10T15:00:00+24:00" }],
+    ["a year before 2000", {
+      newStartTime: "1999-05-10T15:00:00.000Z",
+      newEndTime: "1999-05-10T15:30:00.000Z",
+    }],
+    ["a year after 2100", {
+      newStartTime: "2101-05-10T15:00:00.000Z",
+      newEndTime: "2101-05-10T15:30:00.000Z",
+    }],
+    ["a value that normalises past year 9999", {
+      newStartTime: "9999-12-31T23:59:59-01:00",
+      newEndTime: "9999-12-31T23:59:59-01:00",
+    }],
+    ["a start 6 minutes ago", {
+      newStartTime: new Date(Date.now() - 6 * 60 * 1000).toISOString(),
+      newEndTime: new Date(Date.now() + 24 * 60 * 1000).toISOString(),
+    }],
   ])("rejects %s with BAD_REQUEST", async (_name, override) => {
     const patient = makeUser("patient", PATIENT_USER_ID, {
       patient_id: PATIENT_RECORD_ID,
@@ -304,6 +342,62 @@ describe("schedulingRbacRouter.appointments.reschedule — atomic reschedule (#8
     ).rejects.toMatchObject({ code: "BAD_REQUEST" });
     expect(mocks.transactionFn).not.toHaveBeenCalled();
     expect(mocks.insertFn).not.toHaveBeenCalled();
+  });
+
+  it("accepts a duration of exactly 8 hours", async () => {
+    const patient = makeUser("patient", PATIENT_USER_ID, {
+      patient_id: PATIENT_RECORD_ID,
+    });
+    mocks.state.queue = [[{ ...originalAppointment }], [{ ...originalAppointment }], []];
+    const result = await callerFor(patient).appointments.reschedule({
+      ...RESCHEDULE_INPUT,
+      newEndTime: "2099-05-10T23:00:00.000Z",
+    });
+    expect(result).toMatchObject({ end_time: "2099-05-10T23:00:00.000Z" });
+  });
+
+  it("accepts a start 4 minutes ago", async () => {
+    const patient = makeUser("patient", PATIENT_USER_ID, {
+      patient_id: PATIENT_RECORD_ID,
+    });
+    const start = new Date(Date.now() - 4 * 60 * 1000);
+    mocks.state.queue = [[{ ...originalAppointment }], [{ ...originalAppointment }], []];
+    const result = await callerFor(patient).appointments.reschedule({
+      ...RESCHEDULE_INPUT,
+      newStartTime: start.toISOString(),
+      newEndTime: new Date(start.getTime() + 30 * 60 * 1000).toISOString(),
+    });
+    expect(result).toMatchObject({ status: "scheduled" });
+  });
+
+  it("compares an input with an offset using its normalised value, behind the stored-time guard", async () => {
+    const patient = makeUser("patient", PATIENT_USER_ID, {
+      patient_id: PATIENT_RECORD_ID,
+    });
+    mocks.wheres.length = 0;
+    mocks.state.queue = [[{ ...originalAppointment }], [{ ...originalAppointment }], []];
+    await callerFor(patient).appointments.reschedule({
+      ...RESCHEDULE_INPUT,
+      newStartTime: "2099-05-10T17:00:00+02:00",
+      newEndTime: "2099-05-10T17:30:00+02:00",
+    });
+    const overlap = mocks.wheres.find((w) =>
+      flatten(w).some((p) => p.op === "lt" && p.col === "appointments.start_time"),
+    );
+    const predicates = flatten(overlap);
+    expect(predicates).toContainEqual({
+      op: "lt",
+      col: "appointments.start_time",
+      val: "2099-05-10T15:30:00.000Z",
+    });
+    expect(predicates).toContainEqual({
+      op: "gt",
+      col: "appointments.end_time",
+      val: "2099-05-10T15:00:00.000Z",
+    });
+    expect(
+      predicates.some((p) => p.op === "sql" && p.values?.includes(CANONICAL_PATTERN)),
+    ).toBe(true);
   });
 
   it("stores the new slot in normalised ISO form", async () => {
@@ -317,12 +411,12 @@ describe("schedulingRbacRouter.appointments.reschedule — atomic reschedule (#8
     ];
     const result = await callerFor(patient).appointments.reschedule({
       ...RESCHEDULE_INPUT,
-      newStartTime: "2026-05-10T17:00:00+02:00",
-      newEndTime: "2026-05-10T17:30:00+02:00",
+      newStartTime: "2099-05-10T17:00:00+02:00",
+      newEndTime: "2099-05-10T17:30:00+02:00",
     });
     expect(result).toMatchObject({
-      start_time: "2026-05-10T15:00:00.000Z",
-      end_time: "2026-05-10T15:30:00.000Z",
+      start_time: "2099-05-10T15:00:00.000Z",
+      end_time: "2099-05-10T15:30:00.000Z",
     });
   });
 

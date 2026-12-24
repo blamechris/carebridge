@@ -42,6 +42,8 @@ const state = vi.hoisted(() => ({
   resourceStatus: "draft",
   /** Whether a lookup in the patients table finds a row. */
   patientExists: true,
+  /** True while the schedule listing runs; it reads assignments through a stub. */
+  listingSchedule: false,
   /** The last `where` argument seen per table, for predicate assertions. */
   whereByTable: {} as Record<string, unknown>,
 }));
@@ -161,9 +163,32 @@ vi.mock("drizzle-orm", () => {
     inArray: op("inArray"),
     desc: op("desc"),
     asc: op("asc"),
+    getTableColumns: () => ({
+      id: 1, patient_id: 1, provider_id: 1, appointment_type: 1, start_time: 1,
+      end_time: 1, status: 1, location: 1, reason: 1, notes: 1, encounter_id: 1,
+      cancelled_at: 1, cancelled_by: 1, cancel_reason: 1, reminder_24h_job_id: 1,
+      reminder_2h_job_id: 1, created_at: 1, updated_at: 1,
+    }),
     sql: Object.assign(op("sql"), { raw: op("sql.raw") }),
   };
 });
+
+vi.mock("../middleware/patient-access.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../middleware/patient-access.js")>()),
+  // The schedule listing reads the active care-team assignments through
+  // this stub; every other caller keeps the real lookup.
+  listAssignedPatientIds: vi.fn(async (userId: string) =>
+    state.listingSchedule
+      ? state.onCareTeam
+        ? ["aaaa1111-1111-4111-8111-111111111111"]
+        : []
+      : (
+          await vi.importActual<typeof import("../middleware/patient-access.js")>(
+            "../middleware/patient-access.js",
+          )
+        ).listAssignedPatientIds(userId),
+  ),
+}));
 
 vi.mock("../middleware/rbac.js", () => ({
   // The lookup answers yes only for PATIENT, so a procedure that passed
@@ -887,9 +912,14 @@ describe("scheduling.appointments.listByProvider follows care-team scope", () =>
     state.onCareTeam = a.onCareTeam;
     state.relationship =
       a.scopes !== undefined ? { id: "rel-1", access_scopes: a.scopes } : null;
-    return (await call("scheduling.appointments.listByProvider", actor, range)) as Array<
-      Record<string, unknown>
-    >;
+    state.listingSchedule = true;
+    try {
+      return (await call("scheduling.appointments.listByProvider", actor, range)) as Array<
+        Record<string, unknown>
+      >;
+    } finally {
+      state.listingSchedule = false;
+    }
   }
 
   for (const actor of ["physicianOnTeam", "specialistOnTeam", "nurseOnTeam", "admin"] as ActorName[]) {
@@ -933,10 +963,20 @@ describe("scheduling.appointments.listByProvider follows care-team scope", () =>
     });
   }
 
-  it("keeps every key of the full row in a busy slot", async () => {
-    const full = (await listAs("physicianOnTeam"))[0]!;
+  it("keeps every column of the table in a busy slot, with only the schedule fields set", async () => {
     const busy = (await listAs("physicianOffTeam"))[0]!;
-    expect(Object.keys(busy)).toEqual(expect.arrayContaining(Object.keys(full)));
+    expect(Object.keys(busy).sort()).toEqual(
+      [
+        "id", "patient_id", "provider_id", "appointment_type", "start_time", "end_time",
+        "status", "location", "reason", "notes", "encounter_id", "cancelled_at",
+        "cancelled_by", "cancel_reason", "reminder_24h_job_id", "reminder_2h_job_id",
+        "created_at", "updated_at",
+      ].sort(),
+    );
+    const visible = ["id", "provider_id", "start_time", "end_time", "status", "appointment_type"];
+    for (const [key, value] of Object.entries(busy)) {
+      if (!visible.includes(key)) expect(value).toBeNull();
+    }
   });
 });
 

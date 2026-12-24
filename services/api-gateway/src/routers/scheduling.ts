@@ -22,7 +22,7 @@ import {
   scheduleBlocks,
   users,
 } from "@carebridge/db-schema";
-import { eq, and, gt, gte, lt, lte, desc, ne, sql } from "drizzle-orm";
+import { eq, and, gt, gte, lt, lte, desc, ne, sql, getTableColumns } from "drizzle-orm";
 import crypto from "node:crypto";
 import {
   appointmentTypeSchema,
@@ -39,6 +39,7 @@ import {
   checkPatientAccess,
   enforcePatientAccess,
   isClinicalRole,
+  listAssignedPatientIds,
   ownPatientRecordId,
 } from "../middleware/patient-access.js";
 
@@ -69,17 +70,20 @@ const MAX_APPOINTMENT_MS = 8 * 60 * 60 * 1000;
 /** A new booking may start at most this far before now. */
 const PAST_GRACE_MS = 5 * 60 * 1000;
 
-/**
- * Stored times compare as text, so every value is normalised to
- * `toISOString()` form before it is compared or saved. Rows written before
- * this check can hold other text; queries that compare stored times skip
- * those rows with this pattern so they cannot block a booking.
- */
-const STORED_ISO_PATTERN =
-  "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$";
+const CANONICAL_ISO_PATTERN = "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$";
+const CANONICAL_ISO_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+const MIN_YEAR = 2000;
+const MAX_YEAR = 2100;
 
-function storedTimesAreIso() {
-  return sql`${appointments.start_time} ~ ${STORED_ISO_PATTERN} and ${appointments.end_time} ~ ${STORED_ISO_PATTERN}`;
+/**
+ * Stored times compare as text, which is only correct between values in the
+ * one canonical form `toISOString()` produces. Every accepted time is
+ * normalised to that form before it is compared or saved. Rows in any other
+ * form do not take part in overlap checks or range filters, so a row written
+ * in another form cannot block a booking.
+ */
+function storedTimesAreCanonical() {
+  return sql`${appointments.start_time} ~ ${CANONICAL_ISO_PATTERN} and ${appointments.end_time} ~ ${CANONICAL_ISO_PATTERN}`;
 }
 
 function badRequest(message: string): never {
@@ -87,17 +91,24 @@ function badRequest(message: string): never {
 }
 
 function parseDateTime(value: string, label: string): string {
-  if (!isoDateTimeSchema.safeParse(value).success) {
-    badRequest(`${label} must be an ISO-8601 date and time with a UTC offset`);
+  const invalid = `${label} must be an ISO-8601 date and time with a UTC offset, in the years ${MIN_YEAR} to ${MAX_YEAR}`;
+  if (!isoDateTimeSchema.safeParse(value).success) badRequest(invalid);
+  let canonical: string;
+  try {
+    canonical = new Date(value).toISOString();
+  } catch {
+    return badRequest(invalid);
   }
-  return new Date(value).toISOString();
+  if (!CANONICAL_ISO_REGEX.test(canonical)) badRequest(invalid);
+  const year = Number(canonical.slice(0, 4));
+  if (year < MIN_YEAR || year > MAX_YEAR) badRequest(invalid);
+  return canonical;
 }
 
 /** Validate and normalise an appointment's start and end. */
 function parseAppointmentWindow(
   startValue: string,
   endValue: string,
-  options: { allowPast: boolean },
 ): { start: string; end: string } {
   const start = parseDateTime(startValue, "Start time");
   const end = parseDateTime(endValue, "End time");
@@ -109,11 +120,26 @@ function parseAppointmentWindow(
   if (endMs - startMs > MAX_APPOINTMENT_MS) {
     badRequest("An appointment cannot be longer than 8 hours");
   }
-  if (!options.allowPast && startMs < Date.now() - PAST_GRACE_MS) {
+  if (startMs < Date.now() - PAST_GRACE_MS) {
     badRequest("Appointments cannot be booked in the past");
   }
   return { start, end };
 }
+
+/** Whether the id names an active physician, specialist or nurse. */
+async function isBookableProvider(
+  db: ReturnType<typeof getDb>,
+  providerId: string,
+): Promise<boolean> {
+  const [provider] = await db
+    .select({ id: users.id, role: users.role, is_active: users.is_active })
+    .from(users)
+    .where(eq(users.id, providerId))
+    .limit(1);
+  return Boolean(provider && provider.is_active && isClinicalRole(provider.role));
+}
+
+const PROVIDER_UNAVAILABLE_MESSAGE = "This provider is not available for online booking.";
 
 function isCalendarDate(value: string): boolean {
   if (!calendarDateSchema.safeParse(value).success) return false;
@@ -125,41 +151,38 @@ function isCalendarDate(value: string): boolean {
 function parseRangeBound(value: string, label: string, edge: "start" | "end"): string {
   if (calendarDateSchema.safeParse(value).success) {
     if (!isCalendarDate(value)) badRequest(`${label} must be a real calendar date`);
-    return `${value}T${edge === "start" ? "00:00:00.000" : "23:59:59.999"}Z`;
+    return parseDateTime(`${value}T${edge === "start" ? "00:00:00.000" : "23:59:59.999"}Z`, label);
   }
   return parseDateTime(value, label);
 }
 
-/** The fields of an appointment row a viewer without access to the patient does not see. */
-type BusySlotHidden =
-  | "patient_id"
-  | "location"
-  | "reason"
-  | "notes"
-  | "encounter_id"
-  | "cancelled_by"
-  | "cancel_reason"
-  | "reminder_24h_job_id"
-  | "reminder_2h_job_id";
-
 type AppointmentRow = typeof appointments.$inferSelect;
+
+/** The only fields a viewer without access to the patient sees. */
+const BUSY_SLOT_VISIBLE = [
+  "id",
+  "provider_id",
+  "start_time",
+  "end_time",
+  "status",
+  "appointment_type",
+] as const;
+type BusySlotVisible = (typeof BUSY_SLOT_VISIBLE)[number];
+
 type ScheduleRow = {
-  [K in keyof AppointmentRow]: K extends BusySlotHidden ? AppointmentRow[K] | null : AppointmentRow[K];
+  [K in keyof AppointmentRow]: K extends BusySlotVisible ? AppointmentRow[K] : AppointmentRow[K] | null;
 };
 
+/**
+ * Every column of the table is present; all but the visible ones are null.
+ * The key list comes from the table, so a column added later is hidden by
+ * default.
+ */
 function toBusySlot(row: AppointmentRow): ScheduleRow {
-  return {
-    ...row,
-    patient_id: null,
-    location: null,
-    reason: null,
-    notes: null,
-    encounter_id: null,
-    cancelled_by: null,
-    cancel_reason: null,
-    reminder_24h_job_id: null,
-    reminder_2h_job_id: null,
-  };
+  const slot: Record<string, unknown> = {};
+  for (const key of Object.keys(getTableColumns(appointments))) slot[key] = null;
+  for (const key of BUSY_SLOT_VISIBLE) slot[key] = row[key];
+  return slot as ScheduleRow;
 }
 
 export const schedulingRbacRouter = t.router({
@@ -190,26 +213,21 @@ export const schedulingRbacRouter = t.router({
           .where(
             and(
               eq(appointments.provider_id, providerId),
+              storedTimesAreCanonical(),
               gte(appointments.start_time, startDate),
               lte(appointments.start_time, endDate),
             ),
           )
           .orderBy(appointments.start_time);
 
-        // Full detail for patients on the caller's care team; a busy slot
-        // (time, type and status only) for everyone else's.
-        const patientIds = [...new Set(rows.map((row) => row.patient_id))];
-        const accessible = new Set<string>();
-        for (const patientId of patientIds) {
-          const decision = await checkPatientAccess(
-            ctx.user,
-            patientId,
-            PatientAccess.careTeamRead,
-            ctx.clientIp,
-          );
-          if (decision.allowed) accessible.add(patientId);
-        }
-        return rows.map((row) => (accessible.has(row.patient_id) ? row : toBusySlot(row)));
+        // Full detail for patients on the caller's active care team (admins
+        // see every row); a busy slot (time, type and status only) for the
+        // rest. Care-team assignments are read with one query that does not
+        // use a time-limited grant, so a patient reachable only through an
+        // emergency grant appears here as a busy slot.
+        if (ctx.user.role === "admin") return rows;
+        const assigned = new Set(await listAssignedPatientIds(ctx.user.id));
+        return rows.map((row) => (assigned.has(row.patient_id) ? row : toBusySlot(row)));
       }),
 
     create: protectedProcedure
@@ -229,9 +247,7 @@ export const schedulingRbacRouter = t.router({
         reason: z.string().optional(),
       }))
       .mutation(async ({ ctx, input }) => {
-        const window = parseAppointmentWindow(input.startTime, input.endTime, {
-          allowPast: false,
-        });
+        const window = parseAppointmentWindow(input.startTime, input.endTime);
 
         // Resolve the target patient record.
         //  - patient role: default to the caller's linked record when absent;
@@ -264,13 +280,8 @@ export const schedulingRbacRouter = t.router({
 
         // Looked up after the access check so the answer does not depend on
         // who is asking.
-        const [provider] = await db
-          .select({ id: users.id, role: users.role, is_active: users.is_active })
-          .from(users)
-          .where(eq(users.id, input.providerId))
-          .limit(1);
-        if (!provider || !provider.is_active || !isClinicalRole(provider.role)) {
-          badRequest("Unknown provider");
+        if (!(await isBookableProvider(db, input.providerId))) {
+          badRequest(PROVIDER_UNAVAILABLE_MESSAGE);
         }
 
         const now = new Date().toISOString();
@@ -286,7 +297,7 @@ export const schedulingRbacRouter = t.router({
                 eq(appointments.provider_id, input.providerId),
                 ne(appointments.status, "cancelled"),
                 // Half-open intervals match the availability check.
-                storedTimesAreIso(),
+                storedTimesAreCanonical(),
                 lt(appointments.start_time, window.end),
                 gt(appointments.end_time, window.start),
               ),
@@ -440,9 +451,7 @@ export const schedulingRbacRouter = t.router({
         reason: cancelReasonSchema,
       }))
       .mutation(async ({ ctx, input }) => {
-        const window = parseAppointmentWindow(input.newStartTime, input.newEndTime, {
-          allowPast: true,
-        });
+        const window = parseAppointmentWindow(input.newStartTime, input.newEndTime);
         const db = getDb();
 
         // Pre-transaction lookup: resolve the patient for the access check
@@ -515,7 +524,7 @@ export const schedulingRbacRouter = t.router({
                 eq(appointments.provider_id, current.provider_id),
                 ne(appointments.status, "cancelled"),
                 ne(appointments.id, input.appointmentId),
-                storedTimesAreIso(),
+                storedTimesAreCanonical(),
                 lt(appointments.start_time, window.end),
                 gt(appointments.end_time, window.start),
               ),
@@ -628,6 +637,9 @@ export const schedulingRbacRouter = t.router({
 
         if (!template) return { slots: [] };
 
+        // Offer no slot that create would refuse.
+        if (!(await isBookableProvider(db, input.providerId))) return { slots: [] };
+
         const dayStart = `${input.date}T00:00:00.000Z`;
         const dayEnd = `${input.date}T23:59:59.999Z`;
 
@@ -636,9 +648,11 @@ export const schedulingRbacRouter = t.router({
             and(
               eq(appointments.provider_id, input.providerId),
               ne(appointments.status, "cancelled"),
-              storedTimesAreIso(),
-              gte(appointments.start_time, dayStart),
-              lte(appointments.start_time, dayEnd),
+              storedTimesAreCanonical(),
+              // Every appointment that overlaps the day, including one that
+              // began before it.
+              lt(appointments.start_time, dayEnd),
+              gt(appointments.end_time, dayStart),
             ),
           );
 
@@ -673,7 +687,9 @@ export const schedulingRbacRouter = t.router({
             block.start_time < endISO && block.end_time > startISO,
           );
 
-          slots.push({ start: startISO, end: endISO, available: !hasConflict && !isBlocked });
+          const isPast = slotStart.getTime() < Date.now() - PAST_GRACE_MS;
+
+          slots.push({ start: startISO, end: endISO, available: !hasConflict && !isBlocked && !isPast });
           slotStart.setTime(slotStart.getTime() + slotMinutes * 60 * 1000);
         }
 
