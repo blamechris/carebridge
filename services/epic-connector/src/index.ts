@@ -30,7 +30,18 @@ export {
   fetchSmartConfiguration,
   smartConfigurationUrl,
   type SmartConfiguration,
+  DISCOVERY_TIMEOUT_MS,
+  DISCOVERY_MAX_BYTES,
+  type DiscoveryOptions,
 } from "./capability.js";
+export {
+  isAllowedIssuer,
+  isAllowedEndpoint,
+  normalizeIssuer,
+  loadIssuerPolicy,
+  UnsupportedIssuerError,
+  type IssuerPolicy,
+} from "./issuer.js";
 export {
   generateKeypair,
   publicKeyFingerprint,
@@ -170,6 +181,7 @@ export {
   type BeginLaunchResult,
   type CompleteLaunchArgs,
   type CompleteLaunchResult,
+  LaunchStateError,
 } from "./app-launch/launch-service.js";
 export {
   upsertEpicConnection,
