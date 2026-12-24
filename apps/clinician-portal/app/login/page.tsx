@@ -46,7 +46,7 @@ export default function LoginPage() {
         session: { id: string };
       };
       await setSession(loginResult.user, loginResult.session.id);
-      router.push("/");
+      router.replace("/");
     } catch (err: unknown) {
       const message =
         err instanceof Error ? err.message : "Login failed. Please try again.";
@@ -70,7 +70,7 @@ export default function LoginPage() {
       });
       challengeConsumed = true;
       await setSession(result.user, result.session.id);
-      router.push("/");
+      router.replace("/");
     } catch (err: unknown) {
       const message =
         err instanceof Error ? err.message : "Verification failed. Please try again.";

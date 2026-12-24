@@ -1,10 +1,11 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { state, replace, push } = vi.hoisted(() => ({
+const { state, replace, push, loginMutate } = vi.hoisted(() => ({
   state: { isAuthenticated: false, hydrated: true, verifying: false },
   replace: vi.fn(),
   push: vi.fn(),
+  loginMutate: vi.fn(),
 }));
 
 vi.mock("next/navigation", () => ({
@@ -12,11 +13,16 @@ vi.mock("next/navigation", () => ({
 }));
 
 vi.mock("@carebridge/portal-shared/auth", () => ({
-  useAuth: () => ({ ...state, setSession: vi.fn() }),
+  useAuth: () => ({ ...state, setSession: vi.fn(async () => undefined) }),
 }));
 
 vi.mock("@/lib/trpc", () => ({
-  trpcVanilla: { auth: { login: { mutate: vi.fn() }, mfaCompleteLogin: { mutate: vi.fn() } } },
+  trpcVanilla: {
+    auth: {
+      login: { mutate: (args: unknown) => loginMutate(args) },
+      mfaCompleteLogin: { mutate: vi.fn() },
+    },
+  },
 }));
 
 import LoginPage from "../../app/login/page";
@@ -26,6 +32,7 @@ describe("clinician login page for an already signed-in clinician", () => {
     state.isAuthenticated = false;
     replace.mockClear();
     push.mockClear();
+    loginMutate.mockReset();
   });
 
   afterEach(() => cleanup());
@@ -49,5 +56,19 @@ describe("clinician login page for an already signed-in clinician", () => {
     state.isAuthenticated = true;
     rerender(<LoginPage />);
     expect(replace).toHaveBeenCalledWith("/");
+  });
+
+  it("replaces /login in history after a successful sign-in", async () => {
+    loginMutate.mockResolvedValueOnce({
+      user: { id: "synthetic-clinician", name: "Synthetic Clinician", email: "c@example.invalid", role: "physician" },
+      session: { id: "synthetic-session" },
+    });
+    const { container } = render(<LoginPage />);
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "c@example.invalid" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "example" } });
+    fireEvent.submit(container.querySelector("form")!);
+
+    await waitFor(() => expect(replace).toHaveBeenCalledWith("/"));
+    expect(push).not.toHaveBeenCalled();
   });
 });
