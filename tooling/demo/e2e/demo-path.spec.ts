@@ -44,6 +44,13 @@ async function shot(page: Page, name: string) {
  */
 async function login(page: Page, base: string, user: string, landing: RegExp) {
   for (let attempt = 1; ; attempt++) {
+    if (attempt > 1) {
+      // An earlier attempt may have signed in without the landing text showing
+      // in time. A signed-in visitor is sent from /login to the dashboard, so
+      // clear the session first to get the form back.
+      await page.context().clearCookies();
+      await page.evaluate("window.localStorage.clear()");
+    }
     await page.goto(`${base}/login`);
     await page.fill("#email", `${user}@${DOMAIN}`);
     await page.fill("#password", PASSWORD);
