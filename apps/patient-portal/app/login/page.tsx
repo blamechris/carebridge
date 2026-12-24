@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import type { UserRole } from "@carebridge/shared-types";
 import { useAuth } from "@/lib/auth";
@@ -19,7 +19,15 @@ export default function LoginPage() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const router = useRouter();
-  const { setSession } = useAuth();
+  const { setSession, isAuthenticated } = useAuth();
+
+  // A patient or caregiver who is already signed in (an old /login link, a
+  // bookmark, or Back after signing in) goes to the dashboard instead of
+  // seeing the sign-in form again. isAuthenticated is only true once the
+  // stored session has been restored and verified with the server.
+  useEffect(() => {
+    if (isAuthenticated) router.replace("/");
+  }, [isAuthenticated, router]);
 
   async function handleCredentials(e: React.FormEvent) {
     e.preventDefault();
@@ -38,7 +46,7 @@ export default function LoginPage() {
         session: { id: string };
       };
       await setSession(loginResult.user, loginResult.session.id);
-      router.push("/");
+      router.replace("/");
     } catch (err: unknown) {
       const message =
         err instanceof Error ? err.message : "Login failed. Please try again.";
@@ -62,7 +70,7 @@ export default function LoginPage() {
       });
       challengeConsumed = true;
       await setSession(result.user, result.session.id);
-      router.push("/");
+      router.replace("/");
     } catch (err: unknown) {
       const message =
         err instanceof Error ? err.message : "Verification failed. Please try again.";
