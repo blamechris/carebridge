@@ -195,7 +195,10 @@ export async function broadcastCareTeamInvalidation(
 }
 
 type InvalidationPublisher = Parameters<typeof broadcastCareTeamInvalidation>[0];
-type InvalidationClient = InvalidationPublisher & { quit: () => Promise<unknown> };
+type InvalidationClient = InvalidationPublisher & {
+  quit: () => Promise<unknown>;
+  disconnect: () => void;
+};
 
 let publisherPromise: Promise<InvalidationClient | null> | undefined;
 
@@ -204,12 +207,13 @@ async function getInvalidationPublisher(): Promise<InvalidationClient | null> {
     try {
       const { default: Redis } = await import("ioredis");
       const { getRedisConnection } = await import("@carebridge/redis-config");
-      // Bounded so a slow or unreachable Redis can never queue up work: no
-      // offline queue, one attempt per command, short command timeout.
+      // Bounded so a slow or unreachable Redis cannot hold work for long:
+      // one attempt per command and a short command timeout. The offline
+      // queue stays on so the first publish, sent while the client is still
+      // connecting, is delivered once the connection is ready.
       const client = new Redis({
         ...getRedisConnection(),
         maxRetriesPerRequest: 1,
-        enableOfflineQueue: false,
         commandTimeout: 1000,
       });
       client.on("error", () => undefined);
@@ -222,17 +226,30 @@ async function getInvalidationPublisher(): Promise<InvalidationClient | null> {
 }
 
 /**
- * Quit the invalidation publisher if one was created. Call on shutdown.
+ * Close the invalidation publisher if one was created. Call on shutdown.
+ * `quit()` is given one second; the client is then disconnected either way,
+ * so no socket or reconnect timer is left behind when `quit()` is refused or
+ * never settles.
  */
 export async function closeCareTeamInvalidationPublisher(): Promise<void> {
   const pending = publisherPromise;
   publisherPromise = undefined;
   if (!pending) return;
+  let client: InvalidationClient | null = null;
   try {
-    const client = await pending;
-    await client?.quit();
+    client = await pending;
+    if (!client) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      client.quit(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 1000);
+      }),
+    ]).finally(() => clearTimeout(timer));
   } catch {
-    // Shutting down; nothing further to do.
+    // Shutting down; the disconnect below still runs.
+  } finally {
+    client?.disconnect();
   }
 }
 

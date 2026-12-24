@@ -29,11 +29,13 @@ function makeUser(role: User["role"]): User {
 
 // Redis publisher used by invalidateCareTeamCache; behaviour set per test.
 const redisPublishMock = vi.fn();
-const redisQuitMock = vi.fn(async () => "OK");
+const redisQuitMock = vi.fn(async (): Promise<unknown> => "OK");
+const redisDisconnectMock = vi.fn();
 vi.mock("ioredis", () => ({
   default: class {
     publish = redisPublishMock;
     quit = redisQuitMock;
+    disconnect = redisDisconnectMock;
     on() {
       return this;
     }
@@ -675,5 +677,14 @@ describe("invalidateCareTeamCache", () => {
     await invalidateCareTeamCache("user-A", "patient-1");
     await closeCareTeamInvalidationPublisher();
     expect(redisQuitMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("disconnects the publisher on close when quit is refused", async () => {
+    redisPublishMock.mockResolvedValue(1);
+    redisDisconnectMock.mockClear();
+    redisQuitMock.mockRejectedValueOnce(new Error("not connected"));
+    await invalidateCareTeamCache("user-A", "patient-1");
+    await closeCareTeamInvalidationPublisher();
+    expect(redisDisconnectMock).toHaveBeenCalledTimes(1);
   });
 });
