@@ -114,7 +114,7 @@ const mockDb = {
     }),
   })),
   delete: vi.fn((table: unknown) => ({
-    where: vi.fn((_pred: unknown) => {
+    where: vi.fn((_pred: Pred) => {
       lastDeletePredicate = _pred;
       const removed: SessionRow[] = [];
       if (table === SESSIONS_TABLE) {
