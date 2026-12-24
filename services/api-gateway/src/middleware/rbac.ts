@@ -194,6 +194,89 @@ export async function broadcastCareTeamInvalidation(
   }
 }
 
+type InvalidationPublisher = Parameters<typeof broadcastCareTeamInvalidation>[0];
+type InvalidationClient = InvalidationPublisher & {
+  quit: () => Promise<unknown>;
+  disconnect: () => void;
+};
+
+let publisherPromise: Promise<InvalidationClient | null> | undefined;
+
+async function getInvalidationPublisher(): Promise<InvalidationClient | null> {
+  publisherPromise ??= (async () => {
+    try {
+      const { default: Redis } = await import("ioredis");
+      const { getRedisConnection } = await import("@carebridge/redis-config");
+      // Bounded so a slow or unreachable Redis cannot hold work for long:
+      // one attempt per command and a short command timeout. The offline
+      // queue stays on so the first publish, sent while the client is still
+      // connecting, is delivered once the connection is ready.
+      const client = new Redis({
+        ...getRedisConnection(),
+        maxRetriesPerRequest: 1,
+        commandTimeout: 1000,
+      });
+      client.on("error", () => undefined);
+      return client as unknown as InvalidationClient;
+    } catch {
+      return null;
+    }
+  })();
+  return publisherPromise;
+}
+
+/**
+ * Close the invalidation publisher if one was created. Call on shutdown.
+ * `quit()` is given one second; the client is then disconnected either way,
+ * so no socket or reconnect timer is left behind when `quit()` is refused or
+ * never settles.
+ */
+export async function closeCareTeamInvalidationPublisher(): Promise<void> {
+  const pending = publisherPromise;
+  publisherPromise = undefined;
+  if (!pending) return;
+  let client: InvalidationClient | null = null;
+  try {
+    client = await pending;
+    if (!client) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      client.quit(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 1000);
+      }),
+    ]).finally(() => clearTimeout(timer));
+  } catch {
+    // Shutting down; the disconnect below still runs.
+  } finally {
+    client?.disconnect();
+  }
+}
+
+/**
+ * Invalidate the care-team cache entry for (userId, patientId) on this
+ * replica and publish the invalidation so every other replica drops it too.
+ * Call after any change to a user's care-team assignment or emergency grant.
+ * The local entry is cleared synchronously; the publish is started but never
+ * awaited, so a slow or unavailable Redis cannot hold up the request. A
+ * publish problem leaves other replicas on the short TTL. Never throws.
+ */
+export async function invalidateCareTeamCache(
+  userId: string,
+  patientId: string,
+): Promise<void> {
+  invalidateCareTeamCacheEntry(userId, patientId);
+  void getInvalidationPublisher()
+    .then((publisher) =>
+      publisher
+        ? broadcastCareTeamInvalidation(publisher, userId, patientId)
+        : undefined,
+    )
+    .catch(() => {
+      // Other replicas fall back to the TTL.
+    });
+}
+
 /* ------------------------------------------------------------------ */
 
 /**
@@ -210,9 +293,12 @@ function getUser(request: FastifyRequest): User | undefined {
  * id only — it does not look at the user's role. Callers go through
  * `checkPatientAccess` in ./patient-access.ts, which consults it for
  * clinical roles alone.
- * Uses a short-lived in-memory cache (60 s TTL)
- * so repeated RBAC checks within the same request window avoid extra
- * round-trips to the database.
+ * Assignment-derived answers and "no access" answers use a short-lived
+ * in-memory cache (`CACHE_TTL_MS`) so repeated checks within the same
+ * request window avoid extra round-trips to the database. An answer that
+ * comes from an emergency-access grant is never cached: every use re-reads
+ * the grant, so a revoked or expired grant stops working immediately and
+ * every use writes its own `emergency_access_used` audit row.
  */
 export async function assertCareTeamAccess(
   userId: string,
@@ -289,7 +375,7 @@ export async function assertCareTeamAccess(
         });
       });
 
-    setCache(key, true);
+    // Deliberately not cached — see the function doc.
     return true;
   }
 

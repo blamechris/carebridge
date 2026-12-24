@@ -4,11 +4,16 @@
  * Wraps the messaging service procedures with authentication and
  * authorization. userId is derived from ctx.user.id, never from client input.
  *
+ * Access is default-deny by role: patient, admin and clinical roles use the
+ * participant path, family_caregiver uses the delegated path, and any other
+ * role is refused (empty list for listConversations).
+ *
  * Access model (two paths; first match wins):
  *  1. Participant path (clinicians + patients): the caller is a direct
- *     member of `conversation_participants`. This is the pre-existing
- *     model — care-team clinicians and the patient themselves are always
- *     explicit participants.
+ *     member of `conversation_participants`. Clinical roles additionally
+ *     need current care-team access to the conversation's patient
+ *     (`PatientAccess.messaging`), so leaving the team ends their use of
+ *     the thread. Patients use their own threads by participant row.
  *  2. Delegated-caregiver path (family_caregiver role, issue #909): the
  *     caller is not a participant but holds an active family_relationships
  *     row linking them to the conversation's patient_id, AND that row
@@ -43,13 +48,14 @@ import {
   getRedisConnection,
   CLINICAL_EVENTS_JOB_OPTIONS,
 } from "@carebridge/redis-config";
-import {
-  hasScope,
-  normaliseScopes,
-  type ScopeToken,
-} from "@carebridge/shared-types";
 import crypto from "node:crypto";
 import type { Context } from "../context.js";
+import {
+  PatientAccess,
+  filterReachablePatientIds,
+  enforcePatientAccess,
+  isClinicalRole,
+} from "../middleware/patient-access.js";
 
 const t = initTRPC.context<Context>().create();
 
@@ -67,9 +73,6 @@ const clinicalEventsQueue = new Queue("clinical-events", {
   connection,
   defaultJobOptions: CLINICAL_EVENTS_JOB_OPTIONS,
 });
-
-/** Scope required for a caregiver to access a patient's messaging resources. */
-const MESSAGING_REQUIRED_SCOPE: ScopeToken = "view_and_message";
 
 const CLINICIAN_ROLES = new Set(["physician", "specialist", "nurse"]);
 
@@ -101,100 +104,70 @@ async function assertConversationAccess(userId: string, conversationId: string):
 }
 
 /**
- * Resolve the active family_relationships row linking a caregiver to the
- * given patient record (by `patients.id`). Returns the access_scopes array
- * so callers can run their own `hasScope` check with a role-specific scope
- * requirement. `family_relationships.patient_id` references `users.id`, so
- * we close the mapping through `users.patient_id`.
- */
-async function findActiveFamilyRelationship(
-  caregiverUserId: string,
-  patientRecordId: string,
-): Promise<{ id: string; access_scopes: ScopeToken[] | null } | null> {
-  const db = getDb();
-  const [row] = await db
-    .select({
-      id: familyRelationships.id,
-      access_scopes: familyRelationships.access_scopes,
-    })
-    .from(familyRelationships)
-    .innerJoin(users, eq(users.id, familyRelationships.patient_id))
-    .where(
-      and(
-        eq(familyRelationships.caregiver_id, caregiverUserId),
-        eq(users.patient_id, patientRecordId),
-        eq(familyRelationships.status, "active"),
-      ),
-    )
-    .limit(1);
-  if (!row) return null;
-  return {
-    id: row.id,
-    access_scopes: (row.access_scopes ?? null) as ScopeToken[] | null,
-  };
-}
-
-/**
- * Enforce caregiver scope on a messaging resource. Loads the conversation
- * to resolve the target patient, then requires an active family link with
- * `view_and_message`. Throws FORBIDDEN on any denial. Error messages name
- * the missing scope but never leak patient identifiers.
- */
-async function assertCaregiverMessagingScope(
-  caregiverUserId: string,
-  conversationId: string,
-): Promise<void> {
-  const db = getDb();
-  const [conversation] = await db
-    .select({ id: conversations.id, patient_id: conversations.patient_id })
-    .from(conversations)
-    .where(eq(conversations.id, conversationId))
-    .limit(1);
-
-  if (!conversation) {
-    // Default-deny: treat a missing conversation as access denied rather
-    // than a 404 so enumeration probes can't distinguish "does not exist"
-    // from "you cannot see it".
-    throw new TRPCError({
-      code: "FORBIDDEN",
-      message: "Access denied: conversation not found or not accessible",
-    });
-  }
-
-  const relationship = await findActiveFamilyRelationship(
-    caregiverUserId,
-    conversation.patient_id,
-  );
-  if (!relationship) {
-    throw new TRPCError({
-      code: "FORBIDDEN",
-      message:
-        "Access denied: no active family relationship grants access to this patient",
-    });
-  }
-
-  if (!hasScope(normaliseScopes(relationship.access_scopes), MESSAGING_REQUIRED_SCOPE)) {
-    throw new TRPCError({
-      code: "FORBIDDEN",
-      message: `Access denied: caregiver lacks ${MESSAGING_REQUIRED_SCOPE} scope`,
-    });
-  }
-}
-
-/**
- * Unified access check for messaging reads. Caregivers go through the
- * delegated-scope path; every other role uses the existing participant
- * check (unchanged regression behaviour).
+ * Messaging read/write access for a conversation. Loads the conversation to
+ * resolve its patient, then:
+ *  - caregivers: the shared messaging rule (`view_and_message` scope); a
+ *    missing conversation is FORBIDDEN, not NOT_FOUND;
+ *  - clinical roles: a participant row AND current care-team access;
+ *  - patients and admins: the participant row (admin as before);
+ *  - any other role: FORBIDDEN.
  */
 async function assertMessagingReadAccess(
   user: NonNullable<Context["user"]>,
   conversationId: string,
+  clientIp?: string | null,
 ): Promise<void> {
+  const db = getDb();
   if (user.role === "family_caregiver") {
-    await assertCaregiverMessagingScope(user.id, conversationId);
+    const [conversation] = await db
+      .select({ id: conversations.id, patient_id: conversations.patient_id })
+      .from(conversations)
+      .where(eq(conversations.id, conversationId))
+      .limit(1);
+    if (!conversation) {
+      // A missing conversation reads the same as one the caller cannot see.
+      throw new TRPCError({
+        code: "FORBIDDEN",
+        message: "Access denied: conversation not found or not accessible",
+      });
+    }
+    await enforcePatientAccess(
+      user,
+      conversation.patient_id,
+      PatientAccess.messaging,
+      clientIp,
+    );
     return;
   }
+
+  if (user.role !== "patient" && user.role !== "admin" && !isClinicalRole(user.role)) {
+    throw new TRPCError({
+      code: "FORBIDDEN",
+      message: "Access denied: role not permitted to perform this operation",
+    });
+  }
+
   await assertConversationAccess(user.id, conversationId);
+
+  if (isClinicalRole(user.role)) {
+    const [conversation] = await db
+      .select({ patient_id: conversations.patient_id })
+      .from(conversations)
+      .where(eq(conversations.id, conversationId))
+      .limit(1);
+    if (!conversation) {
+      throw new TRPCError({
+        code: "FORBIDDEN",
+        message: "Access denied: conversation not found or not accessible",
+      });
+    }
+    await enforcePatientAccess(
+      user,
+      conversation.patient_id,
+      PatientAccess.messaging,
+      clientIp,
+    );
+  }
 }
 
 export const messagingRbacRouter = t.router({
@@ -236,17 +209,13 @@ export const messagingRbacRouter = t.router({
   listConversations: protectedProcedure.query(async ({ ctx }) => {
     const db = getDb();
 
-    // Caregivers aren't participants in the patient's conversations, so the
-    // participant lookup used below would return []. Instead, enumerate the
-    // patients they hold `view_and_message` on and return every conversation
-    // for those patients. Filtering happens in-DB on access_scopes so the
-    // naïve list is never materialised.
+    // Caregivers aren't participants in the patient's conversations.
+    // Enumerate the patients they hold an active relationship with and keep
+    // those the shared messaging rule admits, so the list matches what
+    // getConversation would allow.
     if (ctx.user.role === "family_caregiver") {
       const rels = await db
-        .select({
-          patient_user_id: familyRelationships.patient_id,
-          access_scopes: familyRelationships.access_scopes,
-        })
+        .select({ patient_user_id: familyRelationships.patient_id })
         .from(familyRelationships)
         .where(
           and(
@@ -254,28 +223,26 @@ export const messagingRbacRouter = t.router({
             eq(familyRelationships.status, "active"),
           ),
         );
-
-      // Apply `hasScope` in-memory so the same normalisation (null/empty
-      // array -> default) used by read procedures is used here — keeping
-      // "what the list shows" consistent with "what a getById would allow".
-      const authorisedUserIds = rels
-        .filter((r) =>
-          hasScope(
-            normaliseScopes((r.access_scopes ?? null) as ScopeToken[] | null),
-            MESSAGING_REQUIRED_SCOPE,
-          ),
-        )
-        .map((r) => r.patient_user_id);
-
-      if (authorisedUserIds.length === 0) return [];
+      const patientUserIds = rels.map((r) => r.patient_user_id);
+      if (patientUserIds.length === 0) return [];
 
       const userRows = await db
         .select({ id: users.id, patient_id: users.patient_id })
         .from(users)
-        .where(inArray(users.id, authorisedUserIds));
-      const patientRecordIds = userRows
-        .map((u) => u.patient_id)
-        .filter((id): id is string => Boolean(id));
+        .where(inArray(users.id, patientUserIds));
+      const candidateIds = [
+        ...new Set(
+          userRows
+            .map((u) => u.patient_id)
+            .filter((id): id is string => Boolean(id)),
+        ),
+      ];
+      const patientRecordIds = await filterReachablePatientIds(
+        ctx.user,
+        candidateIds,
+        PatientAccess.messaging,
+        ctx.clientIp,
+      );
       if (patientRecordIds.length === 0) return [];
 
       return db
@@ -283,6 +250,15 @@ export const messagingRbacRouter = t.router({
         .from(conversations)
         .where(inArray(conversations.patient_id, patientRecordIds))
         .orderBy(desc(conversations.updated_at));
+    }
+
+    // Only patients, admins and clinical roles have participant threads.
+    if (
+      ctx.user.role !== "patient" &&
+      ctx.user.role !== "admin" &&
+      !isClinicalRole(ctx.user.role)
+    ) {
+      return [];
     }
 
     const participantRows = await db
@@ -293,15 +269,27 @@ export const messagingRbacRouter = t.router({
     if (participantRows.length === 0) return [];
 
     const convIds = participantRows.map((r) => r.conversation_id);
-    return db.select().from(conversations)
+    const rows = await db.select().from(conversations)
       .where(inArray(conversations.id, convIds))
       .orderBy(desc(conversations.updated_at));
+
+    // Clinical roles only see threads for patients they currently reach.
+    if (!isClinicalRole(ctx.user.role)) return rows;
+    const accessible = new Set(
+      await filterReachablePatientIds(
+        ctx.user,
+        [...new Set(rows.map((r) => r.patient_id as string))],
+        PatientAccess.messaging,
+        ctx.clientIp,
+      ),
+    );
+    return rows.filter((r) => accessible.has(r.patient_id as string));
   }),
 
   getConversation: protectedProcedure
     .input(z.object({ conversationId: z.string() }))
     .query(async ({ ctx, input }) => {
-      await assertMessagingReadAccess(ctx.user, input.conversationId);
+      await assertMessagingReadAccess(ctx.user, input.conversationId, ctx.clientIp);
 
       const db = getDb();
       const [conversation] = await db.select().from(conversations)
@@ -422,7 +410,7 @@ export const messagingRbacRouter = t.router({
       limit: z.number().optional().default(50),
     }))
     .query(async ({ ctx, input }) => {
-      await assertMessagingReadAccess(ctx.user, input.conversationId);
+      await assertMessagingReadAccess(ctx.user, input.conversationId, ctx.clientIp);
 
       const db = getDb();
       return db.select().from(messages)
@@ -450,7 +438,7 @@ export const messagingRbacRouter = t.router({
         });
       }
 
-      await assertConversationAccess(ctx.user.id, input.conversationId);
+      await assertMessagingReadAccess(ctx.user, input.conversationId, ctx.clientIp);
 
       const db = getDb();
       const now = new Date().toISOString();
@@ -505,7 +493,7 @@ export const messagingRbacRouter = t.router({
 
       // Verify access via conversation — caregivers go through the scope
       // path, everyone else through the existing participant path.
-      await assertMessagingReadAccess(ctx.user, message.conversation_id);
+      await assertMessagingReadAccess(ctx.user, message.conversation_id, ctx.clientIp);
 
       const readBy = (message.read_by ?? []) as string[];
       if (!readBy.includes(ctx.user.id)) {

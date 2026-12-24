@@ -21,6 +21,11 @@
  *
  * `permission` is checked against `ROLE_PERMISSIONS` for every role, so a
  * rule that names a `write:*` permission admits only the roles that hold it.
+ *
+ * `filterReachablePatientIds` answers the same question for a list of
+ * patients at once, for list-style reads. It records no audit row and does
+ * not consume anything; a real use of a patient's record still goes through
+ * `enforcePatientAccess`.
  */
 import { TRPCError } from "@trpc/server";
 import {
@@ -36,9 +41,10 @@ import {
   getDb,
   careTeamAssignments,
   familyRelationships,
+  emergencyAccess,
   users,
 } from "@carebridge/db-schema";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull } from "drizzle-orm";
 import { assertCareTeamAccess } from "./rbac.js";
 
 /** Roles that reach a patient through the care team. */
@@ -116,6 +122,17 @@ export const PatientAccess = {
     name: "appointments",
     self: true,
     caregiverScope: "view_appointments",
+  } as PatientAccessRule,
+
+  /**
+   * Read or post in a patient's message threads. Patients use their own;
+   * caregivers may read with `view_and_message` (writes are blocked by the
+   * router); clinicians need current care-team access.
+   */
+  messaging: {
+    name: "messaging",
+    self: true,
+    caregiverScope: "view_and_message",
   } as PatientAccessRule,
 
   /** Add to the patient's own symptom journal. First-person only. */
@@ -335,4 +352,54 @@ export async function listAssignedPatientIds(userId: string): Promise<string[]> 
       ),
     );
   return [...new Set(rows.map((r) => r.patient_id as string))];
+}
+
+/**
+ * The subset of `patientIds` the caller reaches under `rule`, for
+ * list-style reads. Clinical roles are answered from two queries in total
+ * (active assignments, and unexpired unrevoked emergency grants limited to
+ * the candidates) and nothing is written. Every other role is decided per
+ * id by `checkPatientAccess`. Order of `patientIds` is preserved.
+ */
+export async function filterReachablePatientIds(
+  user: AccessUser,
+  patientIds: string[],
+  rule: PatientAccessRule,
+  clientIp?: string | null,
+): Promise<string[]> {
+  const candidates = [...new Set(patientIds)];
+  if (candidates.length === 0) return [];
+
+  if (!isClinicalRole(user.role)) {
+    const decisions = await Promise.all(
+      candidates.map((id) => checkPatientAccess(user, id, rule, clientIp)),
+    );
+    return candidates.filter((_, i) => decisions[i].allowed);
+  }
+
+  if (rule.permission && !hasPermission(user as User, rule.permission)) {
+    return [];
+  }
+
+  const assigned = new Set(await listAssignedPatientIds(user.id));
+  const remaining = candidates.filter((id) => !assigned.has(id));
+  const reachable = new Set(candidates.filter((id) => assigned.has(id)));
+
+  if (remaining.length > 0) {
+    const db = getDb();
+    const grants = await db
+      .select({ patient_id: emergencyAccess.patient_id })
+      .from(emergencyAccess)
+      .where(
+        and(
+          eq(emergencyAccess.user_id, user.id),
+          inArray(emergencyAccess.patient_id, remaining),
+          isNull(emergencyAccess.revoked_at),
+          gt(emergencyAccess.expires_at, new Date().toISOString()),
+        ),
+      );
+    for (const g of grants) reachable.add(g.patient_id as string);
+  }
+
+  return candidates.filter((id) => reachable.has(id));
 }

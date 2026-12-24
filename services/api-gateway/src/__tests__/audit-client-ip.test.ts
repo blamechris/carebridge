@@ -103,6 +103,7 @@ vi.mock("../middleware/rbac.js", () => ({
   assertCareTeamAccess: vi.fn(async () => true),
   assertPermission: vi.fn(),
   invalidateCareTeamCacheEntry: vi.fn(),
+  invalidateCareTeamCache: vi.fn(async () => undefined),
 }));
 
 vi.mock("@carebridge/clinical-notes", () => ({
