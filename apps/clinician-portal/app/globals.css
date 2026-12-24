@@ -210,6 +210,15 @@ a {
   min-width: 0;
 }
 
+/* Signed-out pages (the sign-in page) never show the sidebar, so they take
+   the full width instead of keeping an empty sidebar-width gutter on the left.
+   Keyed on the page rather than on the sidebar's absence: the sidebar is also
+   absent while a signed-in session is restored, and dropping the gutter then
+   would shift every signed-in page sideways on load. */
+.app-layout:has(.signed-out-page) > .main-content {
+  margin-left: 0;
+}
+
 /* ───── Page Header ───── */
 
 .page-header {

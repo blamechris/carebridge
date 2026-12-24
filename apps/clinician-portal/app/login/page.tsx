@@ -86,6 +86,7 @@ export default function LoginPage() {
 
   return (
     <div
+      className="signed-out-page"
       style={{
         display: "flex",
         justifyContent: "center",
