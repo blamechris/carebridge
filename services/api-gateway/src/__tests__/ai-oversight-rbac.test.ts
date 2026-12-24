@@ -196,16 +196,14 @@ describe("aiOversightRbacRouter — issue #272 flag-mutation patient-access", ()
     vi.clearAllMocks();
   });
 
-  it("rejects flags.acknowledge when caller is a different patient", async () => {
-    mocks.getFlagById.mockResolvedValueOnce(flagOwnedByPatientB);
-
+  it("rejects flags.acknowledge from a patient before looking the flag up", async () => {
     await expect(
       caller(makeContext(patientA)).flags.acknowledge({
         flagId: flagOwnedByPatientB.id,
       }),
     ).rejects.toMatchObject({ code: "FORBIDDEN" });
 
-    expect(mocks.getFlagById).toHaveBeenCalledWith(flagOwnedByPatientB.id);
+    expect(mocks.getFlagById).not.toHaveBeenCalled();
     expect(mocks.acknowledgeFlag).not.toHaveBeenCalled();
   });
 

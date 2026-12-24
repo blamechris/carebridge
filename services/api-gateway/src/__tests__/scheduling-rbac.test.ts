@@ -350,15 +350,28 @@ describe("schedulingRbacRouter.appointments.create — patient-ownership enforce
 
   // --- family_caregiver --------------------------------------------------
 
-  it("allows a family_caregiver with an active relationship to book", async () => {
+  it("allows a family_caregiver whose relationship includes view_appointments to book", async () => {
     const caregiver = makeUser("family_caregiver", CAREGIVER_ID);
-    // Queue: [hasActiveFamilyLink row exists, overlapping check empty]
-    mocks.state.queue = [[{ id: "rel-1" }], []];
+    // Queue: [active relationship row, overlapping check empty]
+    mocks.state.queue = [[{ id: "rel-1", access_scopes: ["view_appointments"] }], []];
     const result = await callerFor(caregiver).appointments.create({
       ...BOOK_INPUT,
       patientId: PATIENT_RECORD_ID,
     });
     expect(result).toMatchObject({ patient_id: PATIENT_RECORD_ID });
+  });
+
+  it("rejects a family_caregiver whose relationship lacks view_appointments (FORBIDDEN)", async () => {
+    const caregiver = makeUser("family_caregiver", CAREGIVER_ID);
+    // Queue: active relationship row with the default scope set
+    mocks.state.queue = [[{ id: "rel-1", access_scopes: null }]];
+    await expect(
+      callerFor(caregiver).appointments.create({
+        ...BOOK_INPUT,
+        patientId: PATIENT_RECORD_ID,
+      }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(mocks.transactionFn).not.toHaveBeenCalled();
   });
 
   it("rejects a family_caregiver with no active relationship (FORBIDDEN)", async () => {
@@ -499,12 +512,12 @@ describe("schedulingRbacRouter.appointments.cancel — patient-ownership enforce
 
   // --- family_caregiver --------------------------------------------------
 
-  it("allows a family_caregiver with an active relationship to cancel", async () => {
+  it("allows a family_caregiver whose relationship includes view_appointments to cancel", async () => {
     const caregiver = makeUser("family_caregiver", CAREGIVER_ID);
-    // Queue: [appointment lookup, hasActiveFamilyLink row]
+    // Queue: [appointment lookup, active relationship row]
     mocks.state.queue = [
       [{ patient_id: PATIENT_RECORD_ID }],
-      [{ id: "rel-1" }],
+      [{ id: "rel-1", access_scopes: ["view_appointments"] }],
     ];
     const result = await callerFor(caregiver).appointments.cancel({
       appointmentId: APPOINTMENT_ID,

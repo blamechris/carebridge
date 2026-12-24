@@ -23,21 +23,25 @@ import {
   createSOAPTemplate,
   createProgressTemplate,
 } from "@carebridge/clinical-notes";
-import {
-  getDb,
-  clinicalNotes,
-  auditLog,
-  familyRelationships,
-  users,
-} from "@carebridge/db-schema";
-import { and, eq } from "drizzle-orm";
-import {
-  hasScope,
-  normaliseScopes,
-  type ScopeToken,
-} from "@carebridge/shared-types";
+import { getDb, clinicalNotes, auditLog } from "@carebridge/db-schema";
+import { eq } from "drizzle-orm";
 import type { Context } from "../context.js";
-import { assertCareTeamAccess } from "../middleware/rbac.js";
+import {
+  PatientAccess,
+  enforcePatientAccess,
+  enforceRolePermission,
+} from "../middleware/patient-access.js";
+
+/** Map a note-service state or version conflict to a tRPC CONFLICT. */
+function rethrowNoteConflict(err: unknown): never {
+  if (
+    err instanceof Error &&
+    (err.name === "NoteStateError" || err.name === "NoteConflictError")
+  ) {
+    throw new TRPCError({ code: "CONFLICT", message: err.message });
+  }
+  throw err;
+}
 
 const t = initTRPC.context<Context>().create();
 
@@ -49,104 +53,6 @@ const isAuthenticated = t.middleware(({ ctx, next }) => {
 });
 
 const protectedProcedure = t.procedure.use(isAuthenticated);
-
-/**
- * Enforce HIPAA minimum-necessary access for a given user / patientId pair.
- * Throws TRPCError(FORBIDDEN) on denial.
- *
- * Role semantics (kept aligned with patient-records.enforcePatientAccess):
- *  - admin: unrestricted
- *  - patient: own record only
- *  - family_caregiver: active family_relationships row. When `requiredScope`
- *    is provided, the scope set on that row must include it (`hasScope`
- *    superset rules). Notes read procedures pass `"view_notes"`.
- *  - clinicians: active care-team assignment
- *
- * Caregiver branch added for issue #896 (previous notes enforce was
- * clinician-only — caregivers would fall through to the care-team check
- * and get a FORBIDDEN with no route to notes at all).
- */
-async function enforcePatientAccess(
-  user: NonNullable<Context["user"]>,
-  patientId: string,
-  requiredScope?: ScopeToken,
-  clientIp?: string | null,
-): Promise<void> {
-  if (user.role === "admin") return;
-
-  if (user.role === "patient") {
-    // Note: clinical-notes historically used user.id === patientId because
-    // some older test fixtures equate the two. Support both the canonical
-    // user.patient_id mapping (production) and the fixture fallback so
-    // this branch matches the other routers without breaking tests.
-    const ownRecord = user.patient_id ?? user.id;
-    if (ownRecord !== patientId && user.id !== patientId) {
-      throw new TRPCError({
-        code: "FORBIDDEN",
-        message: "Access denied: patients may only access their own records",
-      });
-    }
-    return;
-  }
-
-  if (user.role === "family_caregiver") {
-    // Default-deny: notes mutations (create/update/sign/cosign/amend) all
-    // call enforcePatientAccess without a requiredScope. An undefined
-    // scope here means "not a read procedure" — caregivers never write
-    // clinical notes. Explicit block matches the per-procedure role
-    // checks below and the issue #908 defense-in-depth posture.
-    if (requiredScope === undefined) {
-      throw new TRPCError({
-        code: "FORBIDDEN",
-        message: "Caregivers cannot perform this operation",
-      });
-    }
-    const db = getDb();
-    const [row] = await db
-      .select({
-        id: familyRelationships.id,
-        access_scopes: familyRelationships.access_scopes,
-      })
-      .from(familyRelationships)
-      .innerJoin(users, eq(users.id, familyRelationships.patient_id))
-      .where(
-        and(
-          eq(familyRelationships.caregiver_id, user.id),
-          eq(users.patient_id, patientId),
-          eq(familyRelationships.status, "active"),
-        ),
-      )
-      .limit(1);
-    if (!row) {
-      throw new TRPCError({
-        code: "FORBIDDEN",
-        message:
-          "Access denied: no active family relationship grants access to this patient",
-      });
-    }
-    const scopes = normaliseScopes(
-      (row.access_scopes ?? null) as ScopeToken[] | null,
-    );
-    if (!hasScope(scopes, requiredScope)) {
-      throw new TRPCError({
-        code: "FORBIDDEN",
-        message: `Access denied: caregiver lacks ${requiredScope} scope`,
-      });
-    }
-    return;
-  }
-
-  // Clinicians (physician, specialist, nurse) must be on the care team.
-  // clientIp flows through to the emergency_access_used audit row for
-  // HIPAA § 164.312(b) completeness.
-  const hasAccess = await assertCareTeamAccess(user.id, patientId, clientIp);
-  if (!hasAccess) {
-    throw new TRPCError({
-      code: "FORBIDDEN",
-      message: "Access denied: no active care-team assignment for this patient",
-    });
-  }
-}
 
 const templateBuilders: Record<
   NoteTemplateType,
@@ -163,34 +69,26 @@ export const clinicalNotesRbacRouter = t.router({
   create: protectedProcedure
     .input(createNoteSchema)
     .mutation(async ({ ctx, input }) => {
-      // Issue #908: caregivers are read-only — they must never author a
-      // clinical note. sign/cosign/amend below already gate on
-      // physician/specialist/admin, but create and update had no explicit
-      // role gate and previously relied on enforcePatientAccess to reject
-      // caregivers at the care-team fallback. The caregiver branch added
-      // in #896 broke that assumption, so block here explicitly.
-      if (ctx.user.role === "family_caregiver") {
-        throw new TRPCError({
-          code: "FORBIDDEN",
-          message: "Caregivers cannot create clinical notes",
-        });
-      }
-      await enforcePatientAccess(ctx.user, input.patient_id, undefined, ctx.clientIp);
-      return noteService.createNote(input);
+      await enforcePatientAccess(
+        ctx.user,
+        input.patient_id,
+        PatientAccess.clinicalWrite("write:notes"),
+        ctx.clientIp,
+      );
+      // The author is the signed-in user, whatever provider_id was sent.
+      return noteService.createNote({ ...input, provider_id: ctx.user.id });
     }),
 
   update: protectedProcedure
     .input(z.object({ id: z.string().uuid() }).merge(updateNoteSchema))
     .mutation(async ({ ctx, input }) => {
-      if (ctx.user.role === "family_caregiver") {
-        throw new TRPCError({
-          code: "FORBIDDEN",
-          message: "Caregivers cannot update clinical notes",
-        });
-      }
+      enforceRolePermission(ctx.user, "write:notes");
       const db = getDb();
       const [existing] = await db
-        .select({ patient_id: clinicalNotes.patient_id })
+        .select({
+          patient_id: clinicalNotes.patient_id,
+          status: clinicalNotes.status,
+        })
         .from(clinicalNotes)
         .where(eq(clinicalNotes.id, input.id))
         .limit(1);
@@ -199,10 +97,29 @@ export const clinicalNotesRbacRouter = t.router({
         throw new TRPCError({ code: "NOT_FOUND", message: `Note ${input.id} not found` });
       }
 
-      await enforcePatientAccess(ctx.user, existing.patient_id, undefined, ctx.clientIp);
+      await enforcePatientAccess(
+        ctx.user,
+        existing.patient_id,
+        PatientAccess.clinicalWrite("write:notes"),
+        ctx.clientIp,
+      );
+
+      // Only drafts are edited in place; a signed, cosigned or amended
+      // note changes through `amend`. The note service enforces the same
+      // rule against the row it reads.
+      if (existing.status !== "draft") {
+        throw new TRPCError({
+          code: "CONFLICT",
+          message: `Cannot edit note in status "${existing.status}": use amend for signed notes`,
+        });
+      }
 
       const { id, ...rest } = input;
-      return noteService.updateNote(id, rest);
+      try {
+        return await noteService.updateNote(id, rest);
+      } catch (err) {
+        rethrowNoteConflict(err);
+      }
     }),
 
   sign: protectedProcedure
@@ -216,12 +133,7 @@ export const clinicalNotesRbacRouter = t.router({
       // permission in ROLE_PERMISSIONS (packages/shared-types/src/auth.ts).
       // Enforce that gate explicitly here so a nurse with care-team access
       // cannot forge a physician signature. (HIPAA / issue #271)
-      if (!["physician", "specialist", "admin"].includes(ctx.user.role)) {
-        throw new TRPCError({
-          code: "FORBIDDEN",
-          message: "Access denied: role not permitted to sign clinical notes",
-        });
-      }
+      enforceRolePermission(ctx.user, "sign:notes", "Access denied: role not permitted to sign clinical notes");
 
       const db = getDb();
       const [existing] = await db
@@ -234,13 +146,22 @@ export const clinicalNotesRbacRouter = t.router({
         throw new TRPCError({ code: "NOT_FOUND", message: `Note ${input.noteId} not found` });
       }
 
-      await enforcePatientAccess(ctx.user, existing.patient_id, undefined, ctx.clientIp);
+      await enforcePatientAccess(
+        ctx.user,
+        existing.patient_id,
+        PatientAccess.clinicalWrite("sign:notes"),
+        ctx.clientIp,
+      );
 
       // Signer is always the authenticated caller — never a client-supplied
       // value. The signNoteSchema's `signed_by` field is intentionally
       // ignored at the gateway boundary so signature spoofing is impossible
       // even for permitted roles.
-      return noteService.signNote(input.noteId, ctx.user.id);
+      try {
+        return await noteService.signNote(input.noteId, ctx.user.id);
+      } catch (err) {
+        rethrowNoteConflict(err);
+      }
     }),
 
   cosign: protectedProcedure
@@ -250,12 +171,7 @@ export const clinicalNotesRbacRouter = t.router({
       // and patients must not cosign. Apply the role gate explicitly in
       // the gateway boundary (matching the sign procedure above) rather
       // than relying on a per-service check.
-      if (!["physician", "specialist", "admin"].includes(ctx.user.role)) {
-        throw new TRPCError({
-          code: "FORBIDDEN",
-          message: "Access denied: role not permitted to cosign clinical notes",
-        });
-      }
+      enforceRolePermission(ctx.user, "sign:notes", "Access denied: role not permitted to cosign clinical notes");
 
       const db = getDb();
       const [existing] = await db
@@ -271,7 +187,12 @@ export const clinicalNotesRbacRouter = t.router({
         });
       }
 
-      await enforcePatientAccess(ctx.user, existing.patient_id, undefined, ctx.clientIp);
+      await enforcePatientAccess(
+        ctx.user,
+        existing.patient_id,
+        PatientAccess.clinicalWrite("sign:notes"),
+        ctx.clientIp,
+      );
 
       let result;
       try {
@@ -311,12 +232,7 @@ export const clinicalNotesRbacRouter = t.router({
   amend: protectedProcedure
     .input(amendNoteSchema)
     .mutation(async ({ ctx, input }) => {
-      if (!["physician", "specialist", "admin"].includes(ctx.user.role)) {
-        throw new TRPCError({
-          code: "FORBIDDEN",
-          message: "Access denied: role not permitted to amend clinical notes",
-        });
-      }
+      enforceRolePermission(ctx.user, "sign:notes", "Access denied: role not permitted to amend clinical notes");
 
       const db = getDb();
       // Capture the pre-amend status + version so the audit row can
@@ -345,7 +261,12 @@ export const clinicalNotesRbacRouter = t.router({
         });
       }
 
-      await enforcePatientAccess(ctx.user, existing.patient_id, undefined, ctx.clientIp);
+      await enforcePatientAccess(
+        ctx.user,
+        existing.patient_id,
+        PatientAccess.clinicalWrite("sign:notes"),
+        ctx.clientIp,
+      );
 
       let result;
       try {
@@ -412,7 +333,7 @@ export const clinicalNotesRbacRouter = t.router({
         });
       }
 
-      await enforcePatientAccess(ctx.user, existing.patient_id, "view_notes", ctx.clientIp);
+      await enforcePatientAccess(ctx.user, existing.patient_id, PatientAccess.read("view_notes"), ctx.clientIp);
 
       return noteService.getVersionHistory(input.noteId);
     }),
@@ -420,7 +341,7 @@ export const clinicalNotesRbacRouter = t.router({
   getByPatient: protectedProcedure
     .input(z.object({ patientId: z.string().uuid() }))
     .query(async ({ ctx, input }) => {
-      await enforcePatientAccess(ctx.user, input.patientId, "view_notes", ctx.clientIp);
+      await enforcePatientAccess(ctx.user, input.patientId, PatientAccess.read("view_notes"), ctx.clientIp);
       return noteService.getNotesByPatient(input.patientId);
     }),
 
@@ -433,7 +354,7 @@ export const clinicalNotesRbacRouter = t.router({
         return null;
       }
 
-      await enforcePatientAccess(ctx.user, result.note.patient_id, "view_notes", ctx.clientIp);
+      await enforcePatientAccess(ctx.user, result.note.patient_id, PatientAccess.read("view_notes"), ctx.clientIp);
 
       return result;
     }),

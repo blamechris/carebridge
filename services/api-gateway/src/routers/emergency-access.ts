@@ -8,11 +8,12 @@
 import { z } from "zod";
 import { TRPCError, initTRPC } from "@trpc/server";
 import { getDb } from "@carebridge/db-schema";
-import { emergencyAccess, auditLog } from "@carebridge/db-schema";
+import { emergencyAccess, auditLog, patients } from "@carebridge/db-schema";
 import { eq, and, gt, isNull, desc } from "drizzle-orm";
 import crypto from "node:crypto";
 import type { Context } from "../context.js";
-import { assertPermission } from "../middleware/rbac.js";
+import { assertPermission, invalidateCareTeamCacheEntry } from "../middleware/rbac.js";
+import { isClinicalRole } from "../middleware/patient-access.js";
 
 const t = initTRPC.context<Context>().create();
 
@@ -34,15 +35,28 @@ export const emergencyAccessRbacRouter = t.router({
       justification: z.string().min(10, "Justification must be at least 10 characters"),
     }))
     .mutation(async ({ ctx, input }) => {
-      // Only clinicians and admins can request emergency access
-      if (ctx.user.role === "patient") {
+      // Emergency access is for physicians, specialists, nurses and admins.
+      // Every other role is refused, and a grant is only ever honoured for
+      // the clinical roles (see ../middleware/patient-access.ts).
+      if (!isClinicalRole(ctx.user.role) && ctx.user.role !== "admin") {
         throw new TRPCError({
           code: "FORBIDDEN",
-          message: "Patients cannot request emergency access to other patients",
+          message: "Only clinicians and admins can request emergency access",
         });
       }
 
       const db = getDb();
+
+      // The grant must name a patient record that exists.
+      const [patient] = await db
+        .select({ id: patients.id })
+        .from(patients)
+        .where(eq(patients.id, input.patientId))
+        .limit(1);
+      if (!patient) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Patient not found" });
+      }
+
       const now = new Date();
       const expiresAt = new Date(now.getTime() + DEFAULT_ACCESS_HOURS * 60 * 60 * 1000);
       const id = crypto.randomUUID();
@@ -69,12 +83,21 @@ export const emergencyAccessRbacRouter = t.router({
         timestamp: now.toISOString(),
       });
 
+      // Drop any cached "no access" answer for this pair so the grant is
+      // usable on the caller's next request.
+      invalidateCareTeamCacheEntry(ctx.user.id, input.patientId);
+
       return { id, expires_at: expiresAt.toISOString(), duration_hours: DEFAULT_ACCESS_HOURS };
     }),
 
   check: protectedProcedure
     .input(z.object({ patientId: z.string() }))
     .query(async ({ ctx, input }) => {
+      // Grants are honoured for clinical roles only, so no other role has
+      // emergency access to report.
+      if (!isClinicalRole(ctx.user.role)) {
+        return { hasAccess: false, expiresAt: null };
+      }
       const db = getDb();
       const now = new Date().toISOString();
 

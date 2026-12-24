@@ -72,6 +72,12 @@ export interface MockDb {
   update: RootOperationMock;
   delete: RootOperationMock;
 
+  /**
+   * Runs the callback with this same mock as the transaction handle, so
+   * queued results and call records are shared with non-transactional use.
+   */
+  transaction<T>(callback: (tx: MockDb) => Promise<T>): Promise<T>;
+
   /** Queue a result for the next awaited chain of this operation. */
   queueResult(operation: MockDbOperation, result: MockDbResult): MockDb;
 
@@ -211,6 +217,10 @@ export function createMockDb(): MockDb {
     insert: insertMock,
     update: updateMock,
     delete: deleteMock,
+
+    transaction(callback) {
+      return callback(db);
+    },
 
     queueResult(operation, result) {
       queues[operation].push(result);

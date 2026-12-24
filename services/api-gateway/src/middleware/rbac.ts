@@ -205,8 +205,12 @@ function getUser(request: FastifyRequest): User | undefined {
 }
 
 /**
- * Verify that the authenticated user has an active care-team assignment
- * for the given patient. Uses a short-lived in-memory cache (60 s TTL)
+ * Verify that the user has an active care-team assignment for the given
+ * patient, or an unexpired emergency-access grant. This is a lookup by user
+ * id only — it does not look at the user's role. Callers go through
+ * `checkPatientAccess` in ./patient-access.ts, which consults it for
+ * clinical roles alone.
+ * Uses a short-lived in-memory cache (60 s TTL)
  * so repeated RBAC checks within the same request window avoid extra
  * round-trips to the database.
  */
@@ -338,7 +342,18 @@ export async function assertPatientAccess(
     return false;
   }
 
-  // Clinicians (physician, specialist, nurse) must be on the care team.
+  // Only clinicians (physician, specialist, nurse) reach a patient through
+  // the care team. Any other role is refused here; the tRPC routers apply
+  // the full rule set in ./patient-access.ts.
+  if (user.role !== "physician" && user.role !== "specialist" && user.role !== "nurse") {
+    await logAccessDenial(request, user.id, "role_not_permitted", {
+      requested_patient_id: patientId,
+      role: user.role,
+    });
+    reply.code(403).send({ error: "Access denied" });
+    return false;
+  }
+
   // Pass request.ip so the emergency_access_used audit row written inside
   // assertCareTeamAccess captures the originating IP (HIPAA § 164.312(b)).
   const hasAccess = await assertCareTeamAccess(user.id, patientId, request.ip);
