@@ -37,10 +37,11 @@ examples](docs/direction/patient-family-first.md). The research implementation
 described below and all clinical-use and deployment restrictions above remain in
 effect.
 
-<!-- Hero visual: a live capture of the clinician-portal flag-review workflow is
-     tracked in #1331 and will be embedded here once it exists. No placeholder. -->
-
 A deterministic rules engine paired with an explainable AI oversight layer that surfaces cross-chart inconsistencies for clinician review. It is a first-pass safety net flagging known dangerous patterns — a checklist for the reviewing clinician, not a diagnosis, a verdict, or a second opinion.
+
+![Clinician portal, AI Flags tab for the synthetic patient Juniper Sample: a critical flag titled "Cancer patient with VTE history presents with new neurological symptom — elevated stroke risk" with its recommended action and Acknowledge, Resolve and Dismiss controls, above an info flag noting the language-model review was unavailable](docs/demo/screenshots/12-clinician-juniper-critical-flag.png)
+
+*Synthetic demo data; research software, not for clinical use. More in [Screenshots](#screenshots).*
 
 ## Why CareBridge
 
@@ -62,6 +63,16 @@ For the explicit PostgreSQL connection contract, separate migration injection,
 operator preflight and current qualification limits, see
 [PostgreSQL connections](docs/postgresql-connections.md). Bundled development remains
 the quick-start baseline; customer-managed topologies are not yet qualified.
+
+## Screenshots
+
+These come from the one-command synthetic demo (`pnpm demo`, walkthrough in
+[`docs/demo/README.md`](docs/demo/README.md)). Every patient, clinician and record
+shown is invented; `pnpm demo:verify` regenerates the images.
+
+| Patient portal | Clinician writes a note | Rule fires from the note |
+| --- | --- | --- |
+| [![Patient dashboard for a synthetic patient: details, vitals and active medications](docs/demo/screenshots/02-patient-dashboard.png)](docs/demo/screenshots/02-patient-dashboard.png) | [![New SOAP note for a synthetic patient with the chief complaint "New persistent headache"](docs/demo/screenshots/14-clinician-thistle-note.png)](docs/demo/screenshots/14-clinician-thistle-note.png) | [![The same critical stroke-risk flag, raised for the second synthetic patient seconds after the note was saved](docs/demo/screenshots/16-clinician-thistle-flag-raised.png)](docs/demo/screenshots/16-clinician-thistle-flag-raised.png) |
 
 ## Quick Start
 
