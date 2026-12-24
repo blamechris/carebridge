@@ -539,6 +539,7 @@ const MATRIX: Record<string, { rule: Rule; input: unknown; settlesWith?: string 
   },
   "scheduling.appointments.reschedule": {
     rule: "appointments",
+    settlesWith: "CONFLICT",
     input: {
       appointmentId: RESOURCE,
       reason: "conflict",
