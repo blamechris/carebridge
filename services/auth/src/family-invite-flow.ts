@@ -39,9 +39,20 @@ const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const INVITE_TOKEN_BYTES = 32;
 const INVITE_TOKEN_HEX_LENGTH = INVITE_TOKEN_BYTES * 2;
 
-/** SHA-256 hex digest of an invite token; this is the value stored at rest. */
+/**
+ * Versioned prefix on the stored form of an invite token. A presented token
+ * is exactly 64 hex characters, so it can never equal a stored value that
+ * carries this prefix.
+ */
+const STORED_TOKEN_PREFIX = "sha256:";
+const STORED_TOKEN_LENGTH = STORED_TOKEN_PREFIX.length + 64;
+
+/** Stored form of an invite token: `sha256:` + SHA-256 hex digest. */
 function hashInviteToken(token: string): string {
-  return crypto.createHash("sha256").update(token).digest("hex");
+  return (
+    STORED_TOKEN_PREFIX +
+    crypto.createHash("sha256").update(token).digest("hex")
+  );
 }
 
 function normalizeEmail(email: string): string {
@@ -62,10 +73,10 @@ function normalizeEmail(email: string): string {
  * succeed by matching a prefix.
  */
 function timingSafeTokenEqual(a: string, b: string): boolean {
-  const bufA = Buffer.alloc(INVITE_TOKEN_HEX_LENGTH);
-  const bufB = Buffer.alloc(INVITE_TOKEN_HEX_LENGTH);
-  bufA.write(a.slice(0, INVITE_TOKEN_HEX_LENGTH));
-  bufB.write(b.slice(0, INVITE_TOKEN_HEX_LENGTH));
+  const bufA = Buffer.alloc(STORED_TOKEN_LENGTH);
+  const bufB = Buffer.alloc(STORED_TOKEN_LENGTH);
+  bufA.write(a.slice(0, STORED_TOKEN_LENGTH));
+  bufB.write(b.slice(0, STORED_TOKEN_LENGTH));
   return crypto.timingSafeEqual(bufA, bufB) && a.length === b.length;
 }
 
@@ -215,8 +226,9 @@ export async function acceptFamilyInvite(
   return db.transaction(async (tx) => {
     // Lock the invite row so concurrent accepts serialize through here.
     // Expired rows are filtered at the SQL layer so they are never loaded
-    // into application memory. Invites are stored as the SHA-256 digest of
-    // the issued token, so look up by the digest of the presented token.
+    // into application memory. New invites are stored as `sha256:` plus the
+    // digest of the issued token, so look up by that form of the presented
+    // token first.
     const findPendingInvite = async (storedValue: string) => {
       const [row] = await tx
         .select()
@@ -239,8 +251,10 @@ export async function acceptFamilyInvite(
 
     if (!invite) {
       // Invites created before tokens were stored hashed hold the token as
-      // issued. This fallback can be removed once every such invite has
-      // passed INVITE_TTL_MS (7 days after this change is deployed).
+      // issued. The presented value is 64 hex characters, so it never equals
+      // a `sha256:`-prefixed stored value. This fallback can be removed once
+      // every such invite has passed INVITE_TTL_MS (7 days after this change
+      // is deployed).
       invite = await findPendingInvite(inviteToken);
       matchedStoredValue = inviteToken;
     }
@@ -276,7 +290,9 @@ export async function acceptFamilyInvite(
     // The invite is for one recipient: the accepting account must be an
     // active caregiver account registered with the invited email. Any other
     // account gets the same response as an unknown invite, and the invite
-    // stays pending for its recipient.
+    // stays pending for its recipient. The account row is read with a share
+    // lock so the eligibility checked here holds until the relationship
+    // insert commits.
     const [accepting] = await tx
       .select({
         id: users.id,
@@ -286,6 +302,7 @@ export async function acceptFamilyInvite(
       })
       .from(users)
       .where(eq(users.id, caregiverId))
+      .for("share")
       .limit(1);
 
     const refusalReason = !accepting || accepting.is_active !== true || accepting.role !== "family_caregiver"
@@ -490,45 +507,60 @@ export async function cancelFamilyInvite(
 ): Promise<void> {
   const db = getDb();
 
-  const [invite] = await db
-    .select()
-    .from(familyInvites)
-    .where(eq(familyInvites.id, inviteId))
-    .limit(1);
+  // Read, check and update in one transaction with the same invite row lock
+  // accept takes, so cancel and accept serialise.
+  await db.transaction(async (tx) => {
+    const [invite] = await tx
+      .select()
+      .from(familyInvites)
+      .where(eq(familyInvites.id, inviteId))
+      .for("update")
+      .limit(1);
 
-  if (!invite) {
-    throw new TRPCError({ code: "NOT_FOUND", message: "Invite not found." });
-  }
+    if (!invite) {
+      throw new TRPCError({ code: "NOT_FOUND", message: "Invite not found." });
+    }
 
-  if (invite.status !== "pending") {
-    throw new TRPCError({ code: "BAD_REQUEST", message: "Invite is not pending." });
-  }
+    if (invite.status !== "pending") {
+      throw new TRPCError({ code: "BAD_REQUEST", message: "Invite is not pending." });
+    }
 
-  // Ownership validation (issue #305)
-  const isOwner = invite.patient_id === callerId;
-  const isAdmin = callerRole === "admin";
+    // Ownership validation (issue #305)
+    const isOwner = invite.patient_id === callerId;
+    const isAdmin = callerRole === "admin";
 
-  if (!isOwner && !isAdmin) {
-    throw new TRPCError({
-      code: "FORBIDDEN",
-      message: "You do not have permission to cancel this invite.",
+    if (!isOwner && !isAdmin) {
+      throw new TRPCError({
+        code: "FORBIDDEN",
+        message: "You do not have permission to cancel this invite.",
+      });
+    }
+
+    const now = new Date().toISOString();
+    const cancelled = await tx
+      .update(familyInvites)
+      .set({ status: "cancelled", cancelled_at: now, updated_at: now })
+      .where(
+        and(
+          eq(familyInvites.id, inviteId),
+          eq(familyInvites.status, "pending"),
+        ),
+      )
+      .returning({ id: familyInvites.id });
+
+    if (cancelled.length === 0) {
+      throw new TRPCError({ code: "BAD_REQUEST", message: "Invite is not pending." });
+    }
+
+    await tx.insert(auditLog).values({
+      id: crypto.randomUUID(),
+      user_id: callerId,
+      action: "family_invite_cancelled",
+      resource_type: "family_invite",
+      resource_id: inviteId,
+      details: JSON.stringify({ patient_id: invite.patient_id }),
+      timestamp: now,
     });
-  }
-
-  const now = new Date().toISOString();
-  await db
-    .update(familyInvites)
-    .set({ status: "cancelled", cancelled_at: now, updated_at: now })
-    .where(eq(familyInvites.id, inviteId));
-
-  await db.insert(auditLog).values({
-    id: crypto.randomUUID(),
-    user_id: callerId,
-    action: "family_invite_cancelled",
-    resource_type: "family_invite",
-    resource_id: inviteId,
-    details: JSON.stringify({ patient_id: invite.patient_id }),
-    timestamp: now,
   });
 }
 

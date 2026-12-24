@@ -23,6 +23,11 @@ let inviteRows: Row[] = [];
 let userRows: Row[] = [];
 const insertedRows: Row[] = [];
 const updatedSets: Row[] = [];
+const updateWheres: unknown[] = [];
+// Rows the conditional update reports as changed (RETURNING).
+let updateReturning: Row[] = [{ id: "changed" }];
+// One entry per select chain built: its predicate and requested row locks.
+const selectLog: { where: unknown; locks: string[] }[] = [];
 
 // Controls which virtual "table" the next .select() call reads from.
 // Tests set this before each call path. When a procedure performs more
@@ -44,10 +49,18 @@ function rowsFor(target: SelectTarget): Row[] {
 
 function makeSelectChain(rows: Row[]) {
   const chain: Record<string, unknown> = {};
+  const entry: { where: unknown; locks: string[] } = { where: undefined, locks: [] };
+  selectLog.push(entry);
   chain.from = vi.fn(() => chain);
-  chain.where = vi.fn(() => chain);
+  chain.where = vi.fn((predicate: unknown) => {
+    entry.where = predicate;
+    return chain;
+  });
   chain.orderBy = vi.fn(() => chain);
-  chain.for = vi.fn(() => chain); // SELECT ... FOR UPDATE
+  chain.for = vi.fn((mode: string) => {
+    entry.locks.push(mode);
+    return chain;
+  }); // SELECT ... FOR UPDATE / SHARE
   chain.limit = vi.fn(() => Promise.resolve(rows));
   (chain as { then?: unknown }).then = (onFulfilled: (r: Row[]) => unknown) =>
     Promise.resolve(rows).then(onFulfilled);
@@ -71,9 +84,13 @@ function makeDbLike() {
   }));
   self.update = vi.fn(() => ({
     set: vi.fn((row: Row) => ({
-      where: vi.fn(() => {
+      where: vi.fn((predicate: unknown) => {
         updatedSets.push(row);
-        return Promise.resolve();
+        updateWheres.push(predicate);
+        const result = Promise.resolve();
+        return Object.assign(result, {
+          returning: vi.fn(() => Promise.resolve(updateReturning)),
+        });
       }),
     })),
   }));
@@ -127,6 +144,7 @@ const {
   acceptFamilyInvite,
   revokeFamilyAccess,
   cancelFamilyInvite,
+  listFamilyInvites,
 } = await import("../family-invite-flow.js");
 
 // ---------------------------------------------------------------------------
@@ -148,6 +166,16 @@ const CAREGIVER_ACCOUNT: Row = {
 };
 const sha256Hex = (v: string) =>
   createHash("sha256").update(v).digest("hex");
+// Stored form of a token: versioned prefix plus digest.
+const storedForm = (v: string) => `sha256:${sha256Hex(v)}`;
+
+/** Collect the right-hand values of every eq() on `column` in a predicate. */
+function eqValues(predicate: unknown, column: string): unknown[] {
+  const node = predicate as { op?: string; a?: unknown; b?: unknown; args?: unknown[] };
+  if (!node || typeof node !== "object") return [];
+  if (node.op === "eq") return node.a === column ? [node.b] : [];
+  return (node.args ?? []).flatMap((arg) => eqValues(arg, column));
+}
 
 function defaultSelect() {
   const target = selectScript ? selectScript.shift() ?? selectTarget : selectTarget;
@@ -170,6 +198,9 @@ beforeEach(() => {
   userRows = [];
   insertedRows.length = 0;
   updatedSets.length = 0;
+  updateWheres.length = 0;
+  updateReturning = [{ id: "changed" }];
+  selectLog.length = 0;
   selectTarget = "relationships";
   selectScript = null;
   // Reset implementations that individual tests may have overridden.
@@ -223,7 +254,8 @@ describe("createFamilyInvite", () => {
 
     const invite = insertedRows.find((r) => r.token !== undefined);
     expect(invite?.token).not.toBe(result.token);
-    expect(invite?.token).toBe(sha256Hex(result.token));
+    expect(invite?.token).toBe(storedForm(result.token));
+    expect(invite?.token).toMatch(/^sha256:[0-9a-f]{64}$/);
     expect(JSON.stringify(insertedRows)).not.toContain(result.token);
   });
 
@@ -301,7 +333,7 @@ describe("acceptFamilyInvite (transactional, duplicate-safe)", () => {
     invitee_email: CAREGIVER_EMAIL,
     relationship_type: "spouse",
     status: "pending",
-    token: sha256Hex(ACCEPT_TOKEN),
+    token: storedForm(ACCEPT_TOKEN),
     expires_at: new Date(Date.now() + 86400000).toISOString(),
     created_at: "2026-01-01T00:00:00.000Z",
     updated_at: "2026-01-01T00:00:00.000Z",
@@ -442,7 +474,7 @@ describe("acceptFamilyInvite (recipient match and stored form)", () => {
     invitee_email: CAREGIVER_EMAIL,
     relationship_type: "spouse",
     status: "pending",
-    token: sha256Hex(TOKEN),
+    token: storedForm(TOKEN),
     expires_at: new Date(Date.now() + 86400000).toISOString(),
     created_at: "2026-01-01T00:00:00.000Z",
     updated_at: "2026-01-01T00:00:00.000Z",
@@ -523,6 +555,47 @@ describe("acceptFamilyInvite (recipient match and stored form)", () => {
 
     // invite, account, duplicate check: three selects, no second invite lookup.
     expect(mockDb.select).toHaveBeenCalledTimes(3);
+    expect(eqValues(selectLog[0].where, "family_invites.token")).toEqual([
+      storedForm(TOKEN),
+    ]);
+  });
+
+  it("looks up by the prefixed digest first, then by the presented value", async () => {
+    script([], [{ ...hashedInvite, token: TOKEN }], [CAREGIVER_ACCOUNT], []);
+
+    await acceptFamilyInvite(TOKEN, CAREGIVER);
+
+    expect(eqValues(selectLog[0].where, "family_invites.token")).toEqual([
+      `sha256:${sha256Hex(TOKEN)}`,
+    ]);
+    expect(eqValues(selectLog[1].where, "family_invites.token")).toEqual([TOKEN]);
+  });
+
+  it("refuses the digest part of a stored value with the generic error", async () => {
+    const digest = sha256Hex(TOKEN);
+    script([], []);
+
+    await expect(acceptFamilyInvite(digest, CAREGIVER)).rejects.toMatchObject({
+      code: "NOT_FOUND",
+      message: "Invalid or expired invite.",
+    });
+
+    expect(eqValues(selectLog[0].where, "family_invites.token")).toEqual([
+      `sha256:${sha256Hex(digest)}`,
+    ]);
+    expect(eqValues(selectLog[1].where, "family_invites.token")).toEqual([digest]);
+    expect(updatedSets.some((u) => u.status === "accepted")).toBe(false);
+  });
+
+  it("reads the accepting account's row with a lock", async () => {
+    script([hashedInvite], [CAREGIVER_ACCOUNT], []);
+
+    await acceptFamilyInvite(TOKEN, CAREGIVER);
+
+    const accountRead = selectLog[1];
+    expect(eqValues(accountRead.where, "users.id")).toEqual([CAREGIVER]);
+    expect(accountRead.locks.length).toBeGreaterThan(0);
+    expect(accountRead.locks).toEqual(["share"]);
   });
 });
 
@@ -683,6 +756,42 @@ describe("cancelFamilyInvite", () => {
     }
   });
 
+  it("reads the invite with a row lock", async () => {
+    selectTarget = "invites";
+    inviteRows = [pendingInvite];
+
+    await cancelFamilyInvite(INVITE_ID, PATIENT_A, "patient");
+
+    expect(mockDb.transaction).toHaveBeenCalledTimes(1);
+    expect(selectLog[0].locks).toEqual(["update"]);
+  });
+
+  it("changes nothing when the invite was accepted in the meantime", async () => {
+    selectTarget = "invites";
+    inviteRows = [pendingInvite];
+    // The conditional update finds no pending row to change.
+    updateReturning = [];
+
+    await expect(
+      cancelFamilyInvite(INVITE_ID, PATIENT_A, "patient"),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST", message: "Invite is not pending." });
+
+    expect(eqValues(updateWheres[0], "family_invites.status")).toEqual(["pending"]);
+    expect(eqValues(updateWheres[0], "family_invites.id")).toEqual([INVITE_ID]);
+    expect(insertedRows.some((r) => r.action === "family_invite_cancelled")).toBe(false);
+  });
+
+  it("cancels a pending invite with a status-conditional update", async () => {
+    selectTarget = "invites";
+    inviteRows = [pendingInvite];
+
+    await cancelFamilyInvite(INVITE_ID, PATIENT_A, "patient");
+
+    expect(updatedSets[0]).toMatchObject({ status: "cancelled" });
+    expect(eqValues(updateWheres[0], "family_invites.status")).toEqual(["pending"]);
+    expect(insertedRows.some((r) => r.action === "family_invite_cancelled")).toBe(true);
+  });
+
   it("throws BAD_REQUEST for non-pending invite", async () => {
     selectTarget = "invites";
     inviteRows = [{ ...pendingInvite, status: "accepted" }];
@@ -719,7 +828,7 @@ describe("acceptFamilyInvite (token hardening)", () => {
       invitee_email: "family@example.com",
       relationship_type: "spouse",
       status: "pending",
-      token: sha256Hex(VALID_TOKEN),
+      token: storedForm(VALID_TOKEN),
       expires_at: futureExpiry,
       created_at: "2026-01-01T00:00:00.000Z",
       updated_at: "2026-01-01T00:00:00.000Z",
@@ -838,5 +947,27 @@ describe("acceptFamilyInvite (token hardening)", () => {
     expect(mockDb.update).toHaveBeenCalled();
     const acceptedUpdate = updatedSets.find((r) => r.status === "accepted");
     expect(acceptedUpdate).toBeDefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// listFamilyInvites
+// ---------------------------------------------------------------------------
+
+describe("listFamilyInvites", () => {
+  it("does not select the stored token value", async () => {
+    let projection: Record<string, unknown> | undefined;
+    (mockDb.select as ReturnType<typeof vi.fn>).mockImplementation(
+      (fields: Record<string, unknown>) => {
+        projection = fields;
+        return makeSelectChain([]);
+      },
+    );
+
+    await listFamilyInvites(PATIENT_A);
+
+    expect(projection).toBeDefined();
+    expect(Object.keys(projection ?? {})).not.toContain("token");
+    expect(Object.keys(projection ?? {})).toContain("invitee_email");
   });
 });
