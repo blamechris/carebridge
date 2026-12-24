@@ -10,7 +10,7 @@ import {
   changePasswordSchema,
 } from "@carebridge/shared-types";
 import { getDb, users, sessions, auditLog } from "@carebridge/db-schema";
-import { eq, and, gt, asc, inArray } from "drizzle-orm";
+import { eq, ne, and, gt, asc, inArray } from "drizzle-orm";
 import crypto from "node:crypto";
 import {
   generateSecret,
@@ -466,9 +466,15 @@ export const authRouter = t.router({
 
     if (ctx.sessionId) {
       // Delete only the current session, preserving all other active sessions.
-      await db.delete(sessions).where(
-        and(eq(sessions.id, ctx.sessionId), eq(sessions.user_id, ctx.user.id)),
-      );
+      const removed = await db
+        .delete(sessions)
+        .where(and(eq(sessions.id, ctx.sessionId), eq(sessions.user_id, ctx.user.id)))
+        .returning({ id: sessions.id });
+
+      // Nothing to record when the session was already gone.
+      if (removed.length === 0) {
+        return { success: true };
+      }
 
       // Audit log for session logout (HIPAA § 164.312(b)).
       // Best-effort: don't fail logout if the audit insert throws — the
@@ -499,9 +505,11 @@ export const authRouter = t.router({
   /**
    * Exchange a refresh token for a new session + refresh token pair.
    *
-   * The old session is atomically deleted and a fresh one is created,
-   * so each refresh token is single-use. Refresh tokens are valid for
-   * up to 30 days from session creation regardless of the session TTL.
+   * The session row is rotated in a single statement (new id and refresh
+   * token, same row), so each refresh token is single-use and the session
+   * never has a gap in which it does not exist. The sign-in time
+   * (`created_at`) is preserved, so refresh cannot extend a session past
+   * ABSOLUTE_SESSION_TTL_MS from the original login.
    */
   refreshSession: publicProcedure
     .input(z.object({ refresh_token: z.string().min(1) }))
@@ -522,12 +530,14 @@ export const authRouter = t.router({
 
       const session = sessionRows[0]!;
 
-      // Enforce a 30-day hard cap on how long a refresh token stays valid.
-      const REFRESH_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-      const sessionAge = Date.now() - new Date(session.created_at).getTime();
-      if (sessionAge > REFRESH_TTL_MS) {
+      // The absolute session limit counts from the original sign-in.
+      const signedInAt = new Date(session.created_at).getTime();
+      if (Date.now() - signedInAt > ABSOLUTE_SESSION_TTL_MS) {
         await db.delete(sessions).where(eq(sessions.id, session.id));
-        throw new TRPCError({ code: "UNAUTHORIZED", message: "Refresh token has expired. Please log in again." });
+        throw new TRPCError({
+          code: "UNAUTHORIZED",
+          message: "Session has expired. Please log in again.",
+        });
       }
 
       const userRows = await db
@@ -543,32 +553,31 @@ export const authRouter = t.router({
 
       const row = userRows[0]!;
 
-      // Rotate: the old row is consumed with a returning delete. If it is
-      // already gone (it was logged out or rotated by another request in the
-      // meantime), no new session is issued.
-      const consumed = await db
-        .delete(sessions)
-        .where(eq(sessions.id, session.id))
-        .returning({ id: sessions.id });
-      if (consumed.length === 0) {
-        throw new TRPCError({ code: "UNAUTHORIZED", message: "Invalid refresh token." });
-      }
-
-      await enforceSessionLimit(db, row.id);
-
       const newSessionId = crypto.randomUUID();
       const newRefreshToken = crypto.randomBytes(32).toString("hex");
       const now = new Date().toISOString();
-      const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+      const expiresAt = new Date(
+        Math.min(Date.now() + SESSION_TTL_MS, signedInAt + ABSOLUTE_SESSION_TTL_MS),
+      ).toISOString();
 
-      await db.insert(sessions).values({
-        id: newSessionId,
-        user_id: row.id,
-        expires_at: expiresAt,
-        created_at: now,
-        last_active_at: now,
-        refresh_token: hashToken(newRefreshToken),
-      });
+      // Rotate in one statement. The row always exists (under the old id or
+      // the new one), so a sign-out-everywhere or password change either runs
+      // before this update (it matches nothing) or after it (the rotated row
+      // is removed). If the row is gone or the token was already rotated,
+      // nothing is issued.
+      const rotated = await db
+        .update(sessions)
+        .set({
+          id: newSessionId,
+          refresh_token: hashToken(newRefreshToken),
+          expires_at: expiresAt,
+          last_active_at: now,
+        })
+        .where(and(eq(sessions.id, session.id), eq(sessions.refresh_token, hashedInput)))
+        .returning({ id: sessions.id });
+      if (rotated.length === 0) {
+        throw new TRPCError({ code: "UNAUTHORIZED", message: "Invalid refresh token." });
+      }
 
       // Audit log for session refresh / rotation (HIPAA § 164.312(b)).
       // Best-effort: don't fail the rotation if audit_log is unavailable —
@@ -733,20 +742,16 @@ export const authRouter = t.router({
         .set({ password_hash: newHash, updated_at: now })
         .where(eq(users.id, ctx.user.id));
 
-      // Revoke all *other* sessions for this user (security best practice).
-      // Fetch all sessions, then delete every one except the caller's current session.
-      const allSessions = await db
-        .select({ id: sessions.id })
-        .from(sessions)
-        .where(eq(sessions.user_id, ctx.user.id));
-
-      const toDelete = allSessions
-        .filter((s) => s.id !== ctx.sessionId)
-        .map((s) => s.id);
-
-      if (toDelete.length > 0) {
-        await db.delete(sessions).where(inArray(sessions.id, toDelete));
-      }
+      // Revoke all *other* sessions for this user in one statement; the
+      // caller's current session (if any) is kept.
+      const revoked = await db
+        .delete(sessions)
+        .where(
+          ctx.sessionId
+            ? and(eq(sessions.user_id, ctx.user.id), ne(sessions.id, ctx.sessionId))
+            : eq(sessions.user_id, ctx.user.id),
+        )
+        .returning({ id: sessions.id });
 
       // Audit log for password change (HIPAA § 164.312(b)).
       try {
@@ -757,7 +762,7 @@ export const authRouter = t.router({
           resource_type: "user",
           resource_id: ctx.user.id,
           details: JSON.stringify({
-            sessions_revoked: toDelete.length,
+            sessions_revoked: revoked.length,
           }),
           timestamp: now,
         });

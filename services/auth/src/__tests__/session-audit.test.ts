@@ -1,4 +1,16 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import crypto from "node:crypto";
+
+vi.hoisted(() => {
+  process.env.REFRESH_TOKEN_HMAC_KEY = "test-refresh-hmac-key";
+});
+
+function hashRefresh(token: string): string {
+  return crypto
+    .createHmac("sha256", "test-refresh-hmac-key")
+    .update(token)
+    .digest("hex");
+}
 
 // ---------------------------------------------------------------------------
 // Mocks — set up before importing the module under test
@@ -69,15 +81,20 @@ type Pred = {
 
 function matches(pred: Pred, row: Record<string, unknown>): boolean {
   if (!pred) return true;
+  const field = () => row[String(pred.col).split(".")[1]!];
   switch (pred.op) {
     case "eq":
-      return row[String(pred.col).split(".")[1]!] === pred.val;
+      return field() === pred.val;
+    case "ne":
+      return field() !== pred.val;
+    case "gt":
+      return String(field()) > String(pred.val);
     case "and":
       return (pred.args ?? []).every((a) => matches(a, row));
     case "inArray":
-      return (pred.values ?? []).includes(row[String(pred.col).split(".")[1]!]);
+      return (pred.values ?? []).includes(field());
     default:
-      return true;
+      throw new Error(`mock db: unsupported predicate operator ${String(pred.op)}`);
   }
 }
 
@@ -87,18 +104,23 @@ const mockDb = {
     // We'll stash a holder and resolve in .from().
     const holder: Record<string, unknown> = {};
     holder.from = vi.fn((table: unknown) => {
-      const rows =
+      const source: readonly object[] =
         table === SESSIONS_TABLE
-          ? [...sessionsStore]
+          ? sessionsStore
           : table === "USERS_TABLE"
-            ? [...usersStore]
+            ? usersStore
             : [];
+      // A result set is a snapshot: later writes to the store must not
+      // change rows a caller has already read.
+      const rows: Record<string, unknown>[] = source.map((r) => ({ ...r }));
       // Build a nested chain that supports .where().limit() or .where().orderBy()
       const nested: Record<string, unknown> = {};
       let filtered = rows;
       nested.where = vi.fn((_pred: unknown) => {
         lastPredicate = _pred;
-        // No filtering — tests seed the store to exactly the expected rows.
+        if (table === SESSIONS_TABLE) {
+          filtered = filtered.filter((r) => matches(_pred as Pred, r));
+        }
         return nested;
       });
       nested.orderBy = vi.fn(() => nested);
@@ -144,10 +166,31 @@ const mockDb = {
       return obj;
     }),
   })),
-  update: vi.fn(() => ({
-    set: vi.fn(() => ({
-      where: vi.fn(() => Promise.resolve()),
-    })),
+  update: vi.fn((table: unknown) => ({
+    set: vi.fn((values: Record<string, unknown>) => {
+      return {
+        where: vi.fn((pred: Pred) => {
+          const updated: SessionRow[] = [];
+          if (table === SESSIONS_TABLE) {
+            for (const row of sessionsStore) {
+              if (matches(pred, row as unknown as Record<string, unknown>)) {
+                Object.assign(row, values);
+                updated.push(row);
+              }
+            }
+          }
+          const obj = {
+            returning: vi.fn(() =>
+              Promise.resolve(updated.map((r) => ({ id: r.id }))),
+            ),
+          };
+          (obj as unknown as { then: unknown }).then = (
+            resolve: (v: unknown) => unknown,
+          ) => Promise.resolve().then(resolve);
+          return obj;
+        }),
+      };
+    }),
   })),
 };
 
@@ -163,6 +206,7 @@ vi.mock("drizzle-orm", () => ({
   and: (...args: unknown[]) => ({ op: "and", args }),
   gt: (col: unknown, val: unknown) => ({ op: "gt", col, val }),
   asc: (col: unknown) => ({ op: "asc", col }),
+  ne: (col: unknown, val: unknown) => ({ op: "ne", col, val }),
   inArray: (col: unknown, values: unknown) => ({ op: "inArray", col, values }),
 }));
 
@@ -321,24 +365,40 @@ describe("session lifecycle audit events", () => {
     });
   });
 
-  describe("auth.refreshSession", () => {
-    it("writes a session_refreshed audit entry when an old session is rotated", async () => {
+  describe("auth.logout (already removed)", () => {
+    it("writes no audit entry when the session row was already removed", async () => {
       usersStore.push(makeUser("user-1"));
-      sessionsStore.push({
+
+      const caller = authRouter.createCaller(makeCtx("user-1", "gone-session"));
+      const result = await caller.logout();
+
+      expect(result).toEqual({ success: true });
+      expect(insertedAuditEntries).toHaveLength(0);
+    });
+  });
+
+  describe("auth.refreshSession", () => {
+    const hourMs = 3_600_000;
+
+    function seedSession(overrides: Partial<SessionRow> = {}): SessionRow {
+      const row: SessionRow = {
         id: "old-sess",
         user_id: "user-1",
-        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
-        created_at: new Date().toISOString(),
-        refresh_token: "will-match",
-      });
+        expires_at: new Date(Date.now() + hourMs).toISOString(),
+        created_at: new Date(Date.now() - hourMs).toISOString(),
+        refresh_token: hashRefresh("raw-token"),
+        ...overrides,
+      };
+      sessionsStore.push(row);
+      return row;
+    }
 
-      // The refreshSession code hashes the token, then looks up the session
-      // row. Our fake select ignores predicates and returns the whole table,
-      // which is what we want for this unit test.
+    it("writes a session_refreshed audit entry when a session is rotated", async () => {
+      usersStore.push(makeUser("user-1"));
+      seedSession();
+
       const caller = authRouter.createCaller(makeCtx(null, null));
-      const result = await caller.refreshSession({
-        refresh_token: "any-raw-token",
-      });
+      const result = await caller.refreshSession({ refresh_token: "raw-token" });
 
       expect(result.user.id).toBe("user-1");
 
@@ -352,49 +412,69 @@ describe("session lifecycle audit events", () => {
       expect(entry.resource_id).toBe("old-sess");
       const details = JSON.parse(entry.details as string);
       expect(details.old_session_id).toBe("old-sess");
-      expect(details.new_session_id).toBeDefined();
+      expect(details.new_session_id).toBe(sessionsStore[0]!.id);
     });
-  });
 
-  describe("auth.refreshSession rotation", () => {
-    it("issues a new session and consumes the old row", async () => {
+    it("keeps one row with a new id and token hash and the original sign-in time", async () => {
       usersStore.push(makeUser("user-1"));
-      sessionsStore.push({
-        id: "old-sess",
-        user_id: "user-1",
-        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
-        created_at: new Date().toISOString(),
-        refresh_token: "will-match",
-      });
+      const original = seedSession();
+      const originalCreatedAt = original.created_at;
+      const originalHash = original.refresh_token;
 
       const caller = authRouter.createCaller(makeCtx(null, null));
-      const result = await caller.refreshSession({ refresh_token: "any-raw-token" });
+      const result = await caller.refreshSession({ refresh_token: "raw-token" });
 
-      expect(result.user.id).toBe("user-1");
       expect(sessionsStore).toHaveLength(1);
-      expect(sessionsStore[0]!.id).not.toBe("old-sess");
+      const row = sessionsStore[0]!;
+      expect(row.id).not.toBe("old-sess");
+      expect(row.created_at).toBe(originalCreatedAt);
+      expect(row.refresh_token).not.toBe(originalHash);
+      expect(row.refresh_token).toBe(hashRefresh(result.session.refresh_token));
+      expect(mockDb.insert).not.toHaveBeenCalledWith(SESSIONS_TABLE);
     });
 
-    it("rejects with UNAUTHORIZED and inserts nothing when the old row is already gone", async () => {
+    it("limits the new expiry to the absolute session limit", async () => {
       usersStore.push(makeUser("user-1"));
-      sessionsStore.push({
-        id: "old-sess",
-        user_id: "user-1",
-        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
-        created_at: new Date().toISOString(),
-        refresh_token: "will-match",
-      });
-      // The row is removed between the lookup and the rotation delete.
-      const realWhere = mockDb.select.getMockImplementation()!;
+      const createdAt = Date.now() - 11 * hourMs;
+      seedSession({ created_at: new Date(createdAt).toISOString() });
+
+      const caller = authRouter.createCaller(makeCtx(null, null));
+      await caller.refreshSession({ refresh_token: "raw-token" });
+
+      expect(new Date(sessionsStore[0]!.expires_at).getTime()).toBe(
+        createdAt + 12 * hourMs,
+      );
+    });
+
+    it("refuses a token that matches no session", async () => {
+      usersStore.push(makeUser("user-1"));
+      seedSession();
+
+      const caller = authRouter.createCaller(makeCtx(null, null));
+      await expect(
+        caller.refreshSession({ refresh_token: "different-token" }),
+      ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+
+      expect(sessionsStore).toHaveLength(1);
+      expect(sessionsStore[0]!.id).toBe("old-sess");
+      expect(insertedAuditEntries).toHaveLength(0);
+    });
+
+    it("refuses and writes nothing when the row is gone before the rotation", async () => {
+      usersStore.push(makeUser("user-1"));
+      const row = seedSession();
+      // The lookup sees the row, but it is removed before the rotation runs.
+      const realSelect = mockDb.select.getMockImplementation()!;
       mockDb.select.mockImplementationOnce((shape?: unknown) => {
-        const holder = realWhere(shape) as { from: (t: unknown) => unknown };
-        const rowsSnapshot = [...sessionsStore];
-        sessionsStore.length = 0;
+        const holder = realSelect(shape) as { from: (t: unknown) => unknown };
         return {
           from: (t: unknown) => {
             const nested = holder.from(t) as Record<string, unknown>;
             if (t === SESSIONS_TABLE) {
-              nested.limit = vi.fn(() => Promise.resolve(rowsSnapshot));
+              nested.limit = vi.fn(() => {
+                sessionsStore.length = 0;
+                return Promise.resolve([row]);
+              });
             }
             return nested;
           },
@@ -403,11 +483,56 @@ describe("session lifecycle audit events", () => {
 
       const caller = authRouter.createCaller(makeCtx(null, null));
       await expect(
-        caller.refreshSession({ refresh_token: "any-raw-token" }),
+        caller.refreshSession({ refresh_token: "raw-token" }),
       ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
 
       expect(sessionsStore).toHaveLength(0);
-      expect(mockDb.insert).not.toHaveBeenCalled();
+      expect(insertedAuditEntries).toHaveLength(0);
+    });
+
+    it("refuses when the token was rotated after the lookup", async () => {
+      usersStore.push(makeUser("user-1"));
+      const row = seedSession();
+      const realSelect = mockDb.select.getMockImplementation()!;
+      mockDb.select.mockImplementationOnce((shape?: unknown) => {
+        const holder = realSelect(shape) as { from: (t: unknown) => unknown };
+        return {
+          from: (t: unknown) => {
+            const nested = holder.from(t) as Record<string, unknown>;
+            if (t === SESSIONS_TABLE) {
+              nested.limit = vi.fn(() => {
+                sessionsStore[0]!.refresh_token = hashRefresh("newer-token");
+                return Promise.resolve([row]);
+              });
+            }
+            return nested;
+          },
+        };
+      });
+
+      const caller = authRouter.createCaller(makeCtx(null, null));
+      await expect(
+        caller.refreshSession({ refresh_token: "raw-token" }),
+      ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+
+      expect(sessionsStore).toHaveLength(1);
+      expect(sessionsStore[0]!.id).toBe("old-sess");
+      expect(insertedAuditEntries).toHaveLength(0);
+    });
+
+    it("refuses a session signed in more than 12 hours ago and removes it", async () => {
+      usersStore.push(makeUser("user-1"));
+      seedSession({ created_at: new Date(Date.now() - 13 * hourMs).toISOString() });
+
+      const caller = authRouter.createCaller(makeCtx(null, null));
+      await expect(
+        caller.refreshSession({ refresh_token: "raw-token" }),
+      ).rejects.toMatchObject({
+        code: "UNAUTHORIZED",
+        message: "Session has expired. Please log in again.",
+      });
+
+      expect(sessionsStore).toHaveLength(0);
       expect(insertedAuditEntries).toHaveLength(0);
     });
   });

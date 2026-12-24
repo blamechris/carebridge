@@ -65,15 +65,20 @@ type Pred = {
 
 function matches(pred: Pred, row: Record<string, unknown>): boolean {
   if (!pred) return true;
+  const field = () => row[String(pred.col).split(".")[1]!];
   switch (pred.op) {
     case "eq":
-      return row[String(pred.col).split(".")[1]!] === pred.val;
+      return field() === pred.val;
+    case "ne":
+      return field() !== pred.val;
+    case "gt":
+      return String(field()) > String(pred.val);
     case "and":
       return (pred.args ?? []).every((a) => matches(a, row));
     case "inArray":
-      return (pred.values ?? []).includes(row[String(pred.col).split(".")[1]!]);
+      return (pred.values ?? []).includes(field());
     default:
-      return true;
+      throw new Error(`mock db: unsupported predicate operator ${String(pred.op)}`);
   }
 }
 
@@ -136,13 +141,32 @@ const mockDb = {
       return obj;
     }),
   })),
-  update: vi.fn(() => ({
+  update: vi.fn((table: unknown) => ({
     set: vi.fn((values: Record<string, unknown>) => {
       if (values.password_hash) {
         updatedPasswordHash = values.password_hash as string;
       }
       return {
-        where: vi.fn(() => Promise.resolve()),
+        where: vi.fn((pred: Pred) => {
+          const updated: SessionRow[] = [];
+          if (table === SESSIONS_TABLE) {
+            for (const row of sessionsStore) {
+              if (matches(pred, row as unknown as Record<string, unknown>)) {
+                Object.assign(row, values);
+                updated.push(row);
+              }
+            }
+          }
+          const obj = {
+            returning: vi.fn(() =>
+              Promise.resolve(updated.map((r) => ({ id: r.id }))),
+            ),
+          };
+          (obj as unknown as { then: unknown }).then = (
+            resolve: (v: unknown) => unknown,
+          ) => Promise.resolve().then(resolve);
+          return obj;
+        }),
       };
     }),
   })),
@@ -160,6 +184,7 @@ vi.mock("drizzle-orm", () => ({
   and: (...args: unknown[]) => ({ op: "and", args }),
   gt: (col: unknown, val: unknown) => ({ op: "gt", col, val }),
   asc: (col: unknown) => ({ op: "asc", col }),
+  ne: (col: unknown, val: unknown) => ({ op: "ne", col, val }),
   inArray: (col: unknown, values: unknown) => ({ op: "inArray", col, values }),
 }));
 
@@ -344,12 +369,14 @@ describe("auth.changePassword", () => {
       newPassword: "newSecurePass1",
     });
 
-    // The delete mock was called to revoke other sessions.
-    expect(mockDb.delete).toHaveBeenCalled();
-    // Only the other sessions are removed; the caller's own session row is kept.
+    // Other sessions are removed in one statement; the caller's own row is kept.
+    expect(mockDb.delete).toHaveBeenCalledTimes(1);
     expect(lastDeletePredicate).toMatchObject({
-      op: "inArray",
-      values: ["other-session-1", "other-session-2"],
+      op: "and",
+      args: [
+        { op: "eq", col: "sessions.user_id", val: "user-1" },
+        { op: "ne", col: "sessions.id", val: "current-session" },
+      ],
     });
     expect(sessionsStore.map((r) => r.id)).toEqual(["current-session"]);
   });
@@ -374,5 +401,7 @@ describe("auth.changePassword", () => {
       "current-session",
       "foreign-session",
     ]);
+    const entry = insertedAuditEntries.find((e) => e.action === "password_changed")!;
+    expect(JSON.parse(entry.details as string).sessions_revoked).toBe(1);
   });
 });
