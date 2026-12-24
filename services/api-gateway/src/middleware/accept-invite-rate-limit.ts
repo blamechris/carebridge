@@ -17,8 +17,10 @@
 
 import type { FastifyRequest, FastifyReply } from "fastify";
 import type Redis from "ioredis";
+import { requestTargetsProcedure } from "./trpc-procedure.js";
 
 export const ACCEPT_INVITE_URL_PREFIX = "/trpc/familyAccess.acceptInvite";
+export const ACCEPT_INVITE_PROCEDURE = "familyAccess.acceptInvite";
 export const ACCEPT_INVITE_WINDOW_SECONDS = 60 * 60;
 export const ACCEPT_INVITE_KEY_PREFIX = "ratelimit:acceptInvite:";
 
@@ -41,7 +43,7 @@ export function makeAcceptInviteRateLimitHook(
     req: FastifyRequest,
     reply: FastifyReply,
   ): Promise<FastifyReply | void> {
-    if (!req.url?.startsWith(ACCEPT_INVITE_URL_PREFIX)) {
+    if (!requestTargetsProcedure(req.url, [ACCEPT_INVITE_PROCEDURE])) {
       return;
     }
     const key = `${ACCEPT_INVITE_KEY_PREFIX}${req.ip}`;

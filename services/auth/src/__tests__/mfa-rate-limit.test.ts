@@ -29,6 +29,27 @@ vi.mock("ioredis", () => {
       return deleted;
     }
 
+    async incr(key: string): Promise<number> {
+      const entry = store.get(key);
+      const live = entry && Date.now() < entry.expiresAt ? entry : undefined;
+      const next = Number(live?.value ?? 0) + 1;
+      store.set(key, { value: String(next), expiresAt: live?.expiresAt ?? Infinity });
+      return next;
+    }
+
+    async expire(key: string, seconds: number): Promise<number> {
+      const entry = store.get(key);
+      if (!entry) return 0;
+      entry.expiresAt = Date.now() + seconds * 1000;
+      return 1;
+    }
+
+    async ttl(key: string): Promise<number> {
+      const entry = store.get(key);
+      if (!entry || Date.now() >= entry.expiresAt) return -2;
+      return entry.expiresAt === Infinity ? -1 : Math.ceil((entry.expiresAt - Date.now()) / 1000);
+    }
+
     async exists(key: string): Promise<number> {
       const entry = store.get(key);
       if (!entry) return 0;
@@ -56,8 +77,7 @@ vi.mock("ioredis", () => {
 });
 
 import {
-  checkMFARateLimit,
-  recordMFAAttempt,
+  consumeMFAAttempt,
   clearMFAAttempts,
   _resetAllAttempts,
   MFA_MAX_ATTEMPTS,
@@ -75,97 +95,70 @@ describe("MFA rate limiter", () => {
     vi.useRealTimers();
   });
 
-  it("allows the first attempt", async () => {
-    const result = await checkMFARateLimit("session-1");
-    expect(result.allowed).toBe(true);
-  });
+  async function useUp(key: string, n: number) {
+    for (let i = 0; i < n; i++) await consumeMFAAttempt(key);
+  }
 
-  it("allows up to MAX_ATTEMPTS failed attempts", async () => {
+  it("allows up to MAX_ATTEMPTS attempts", async () => {
     for (let i = 0; i < MFA_MAX_ATTEMPTS; i++) {
-      expect((await checkMFARateLimit("session-1")).allowed).toBe(true);
-      await recordMFAAttempt("session-1");
+      expect((await consumeMFAAttempt("user-1")).allowed).toBe(true);
     }
   });
 
-  it("blocks after MAX_ATTEMPTS failed attempts", async () => {
-    for (let i = 0; i < MFA_MAX_ATTEMPTS; i++) {
-      await recordMFAAttempt("session-1");
-    }
-    const result = await checkMFARateLimit("session-1");
+  it("refuses the attempt after MAX_ATTEMPTS", async () => {
+    await useUp("user-1", MFA_MAX_ATTEMPTS);
+    const result = await consumeMFAAttempt("user-1");
     expect(result.allowed).toBe(false);
     expect(result.retryAfterMs).toBeGreaterThan(0);
     expect(result.retryAfterMs).toBeLessThanOrEqual(MFA_WINDOW_MS);
   });
 
-  it("returns correct retryAfterMs", async () => {
-    for (let i = 0; i < MFA_MAX_ATTEMPTS; i++) {
-      await recordMFAAttempt("session-1");
-    }
+  it("counts concurrent attempts atomically", async () => {
+    const results = await Promise.all(
+      Array.from({ length: MFA_MAX_ATTEMPTS + 3 }, () =>
+        consumeMFAAttempt("user-1"),
+      ),
+    );
+    expect(results.filter((r) => r.allowed)).toHaveLength(MFA_MAX_ATTEMPTS);
+  });
 
-    // Advance 5 minutes
+  it("returns correct retryAfterMs", async () => {
+    await useUp("user-1", MFA_MAX_ATTEMPTS);
     vi.advanceTimersByTime(5 * 60 * 1000);
 
-    const result = await checkMFARateLimit("session-1");
+    const result = await consumeMFAAttempt("user-1");
     expect(result.allowed).toBe(false);
-    // Should be roughly 10 minutes remaining
     expect(result.retryAfterMs).toBeLessThanOrEqual(10 * 60 * 1000);
     expect(result.retryAfterMs).toBeGreaterThan(9 * 60 * 1000);
   });
 
   it("resets after the window expires", async () => {
-    for (let i = 0; i < MFA_MAX_ATTEMPTS; i++) {
-      await recordMFAAttempt("session-1");
-    }
-    expect((await checkMFARateLimit("session-1")).allowed).toBe(false);
+    await useUp("user-1", MFA_MAX_ATTEMPTS);
+    expect((await consumeMFAAttempt("user-1")).allowed).toBe(false);
 
-    // Advance past the window
-    vi.advanceTimersByTime(MFA_WINDOW_MS + 1);
+    vi.advanceTimersByTime(MFA_WINDOW_MS + 1000);
 
-    expect((await checkMFARateLimit("session-1")).allowed).toBe(true);
+    expect((await consumeMFAAttempt("user-1")).allowed).toBe(true);
   });
 
   it("clearMFAAttempts resets the counter for a key", async () => {
-    for (let i = 0; i < MFA_MAX_ATTEMPTS; i++) {
-      await recordMFAAttempt("session-1");
-    }
-    expect((await checkMFARateLimit("session-1")).allowed).toBe(false);
+    await useUp("user-1", MFA_MAX_ATTEMPTS);
+    expect((await consumeMFAAttempt("user-1")).allowed).toBe(false);
 
-    await clearMFAAttempts("session-1");
-    expect((await checkMFARateLimit("session-1")).allowed).toBe(true);
+    await clearMFAAttempts("user-1");
+    expect((await consumeMFAAttempt("user-1")).allowed).toBe(true);
   });
 
   it("tracks separate keys independently", async () => {
-    for (let i = 0; i < MFA_MAX_ATTEMPTS; i++) {
-      await recordMFAAttempt("session-a");
-    }
-    expect((await checkMFARateLimit("session-a")).allowed).toBe(false);
-    expect((await checkMFARateLimit("session-b")).allowed).toBe(true);
-  });
-
-  it("recordMFAAttempt resets if window has expired", async () => {
-    await recordMFAAttempt("session-1");
-    await recordMFAAttempt("session-1");
-
-    // Advance past the window
-    vi.advanceTimersByTime(MFA_WINDOW_MS + 1);
-
-    // This should start a fresh window
-    await recordMFAAttempt("session-1");
-    expect((await checkMFARateLimit("session-1")).allowed).toBe(true);
-
-    // Should be able to do MAX_ATTEMPTS - 1 more (already recorded 1 above)
-    for (let i = 1; i < MFA_MAX_ATTEMPTS; i++) {
-      await recordMFAAttempt("session-1");
-    }
-    expect((await checkMFARateLimit("session-1")).allowed).toBe(false);
+    await useUp("user-a", MFA_MAX_ATTEMPTS);
+    expect((await consumeMFAAttempt("user-a")).allowed).toBe(false);
+    expect((await consumeMFAAttempt("user-b")).allowed).toBe(true);
   });
 
   it("reports retryAfterMs in minutes correctly for error messages", async () => {
-    for (let i = 0; i < MFA_MAX_ATTEMPTS; i++) {
-      await recordMFAAttempt("session-1");
-    }
+    await useUp("user-1", MFA_MAX_ATTEMPTS);
 
-    const result = await checkMFARateLimit("session-1");
+    const result = await consumeMFAAttempt("user-1");
     expect(result.allowed).toBe(false);
 
     const retryMinutes = Math.ceil((result.retryAfterMs ?? 0) / 60_000);

@@ -23,10 +23,14 @@ import {
   buildOTPAuthQRCode,
 } from "./totp.js";
 import {
-  checkMFARateLimit,
-  recordMFAAttempt,
+  consumeMFAAttempt,
   clearMFAAttempts,
 } from "./mfa-rate-limit.js";
+import {
+  isLoginLocked,
+  recordFailedLogin,
+  clearFailedLogins,
+} from "./login-rate-limit.js";
 import {
   hashPassword,
   verifyPassword,
@@ -255,6 +259,36 @@ function buildUserResponse(row: {
   };
 }
 
+// ---------- Sign-in and code-entry limits ----------
+
+let _dummyPasswordHash: Promise<string> | null = null;
+
+/**
+ * Hash checked when no account matches the submitted email, so a missing
+ * account and a wrong password take the same path. Generated once, lazily.
+ */
+function getDummyPasswordHash(): Promise<string> {
+  if (!_dummyPasswordHash) {
+    _dummyPasswordHash = hashPassword(crypto.randomBytes(16).toString("hex"));
+  }
+  return _dummyPasswordHash;
+}
+
+/**
+ * Count one code-entry attempt for the user (shared budget across the login
+ * code step, mfaVerify and mfaDisable) and refuse when the budget is used.
+ */
+async function enforceMFACodeLimit(userId: string): Promise<void> {
+  const rateLimit = await consumeMFAAttempt(userId);
+  if (!rateLimit.allowed) {
+    const retryMinutes = Math.ceil((rateLimit.retryAfterMs ?? 0) / 60_000);
+    throw new TRPCError({
+      code: "TOO_MANY_REQUESTS",
+      message: `Too many MFA attempts. Try again in ${retryMinutes} minute${retryMinutes === 1 ? "" : "s"}.`,
+    });
+  }
+}
+
 // ---------- Router ----------
 
 export const authRouter = t.router({
@@ -265,6 +299,14 @@ export const authRouter = t.router({
   login: publicProcedure.input(loginSchema).mutation(async ({ input }) => {
     const db = getDb();
 
+    // Same refusal whether or not the account exists.
+    if (await isLoginLocked(input.email)) {
+      throw new TRPCError({
+        code: "TOO_MANY_REQUESTS",
+        message: "Too many sign-in attempts. Try again later.",
+      });
+    }
+
     const userRows = await db
       .select()
       .from(users)
@@ -272,6 +314,8 @@ export const authRouter = t.router({
       .limit(1);
 
     if (userRows.length === 0) {
+      await checkPassword(input.password, await getDummyPasswordHash());
+      await recordFailedLogin(input.email);
       throw new TRPCError({
         code: "UNAUTHORIZED",
         message: "Invalid email or password.",
@@ -281,11 +325,14 @@ export const authRouter = t.router({
     const row = userRows[0]!;
 
     if (!(await checkPassword(input.password, row.password_hash))) {
+      await recordFailedLogin(input.email);
       throw new TRPCError({
         code: "UNAUTHORIZED",
         message: "Invalid email or password.",
       });
     }
+
+    await clearFailedLogins(input.email);
 
     if (!row.is_active) {
       throw new TRPCError({
@@ -340,16 +387,6 @@ export const authRouter = t.router({
   mfaCompleteLogin: publicProcedure
     .input(mfaCompleteLoginSchema)
     .mutation(async ({ input }) => {
-      // Rate-limit check keyed on mfaSessionId
-      const rateLimit = await checkMFARateLimit(input.mfaSessionId);
-      if (!rateLimit.allowed) {
-        const retryMinutes = Math.ceil((rateLimit.retryAfterMs ?? 0) / 60_000);
-        throw new TRPCError({
-          code: "TOO_MANY_REQUESTS",
-          message: `Too many MFA attempts. Try again in ${retryMinutes} minute${retryMinutes === 1 ? "" : "s"}.`,
-        });
-      }
-
       const db = getDb();
       const pending = await getPendingMFASession(input.mfaSessionId);
 
@@ -364,6 +401,9 @@ export const authRouter = t.router({
       if (!pending) {
         throw genericMfaChallengeError;
       }
+
+      // Code entry is limited per account, not per login.
+      await enforceMFACodeLimit(pending.userId);
 
       // Look up the user
       const userRows = await db
@@ -385,7 +425,6 @@ export const authRouter = t.router({
       if (/^\d{6}$/.test(code) && row.mfa_secret) {
         // Reject replayed codes before cryptographic verification
         if (await isTOTPCodeUsed(row.id, code)) {
-          recordMFAAttempt(input.mfaSessionId);
           throw new TRPCError({
             code: "UNAUTHORIZED",
             message: "Invalid MFA code.",
@@ -414,7 +453,6 @@ export const authRouter = t.router({
       }
 
       if (!verified) {
-        await recordMFAAttempt(input.mfaSessionId);
         throw new TRPCError({
           code: "UNAUTHORIZED",
           message: "Invalid MFA code.",
@@ -427,7 +465,7 @@ export const authRouter = t.router({
       }
 
       // Successful verification -- clear rate-limit history and pending session
-      await clearMFAAttempts(input.mfaSessionId);
+      await clearMFAAttempts(row.id);
       await deletePendingMFASession(input.mfaSessionId);
 
       // Create real session (evict oldest if at concurrent limit first)
@@ -839,6 +877,8 @@ export const authRouter = t.router({
     .mutation(async ({ ctx, input }) => {
       const db = getDb();
 
+      await enforceMFACodeLimit(ctx.user.id);
+
       // Fetch the stored (but not yet enabled) secret
       const rows = await db
         .select({ mfa_secret: users.mfa_secret })
@@ -871,6 +911,7 @@ export const authRouter = t.router({
 
       // Mark TOTP code as used to prevent replay attacks
       await markTOTPCodeUsed(ctx.user.id, input.code);
+      await clearMFAAttempts(ctx.user.id);
 
       // Enable MFA
       await db
@@ -893,6 +934,8 @@ export const authRouter = t.router({
     .input(mfaDisableSchema)
     .mutation(async ({ ctx, input }) => {
       const db = getDb();
+
+      await enforceMFACodeLimit(ctx.user.id);
 
       // Fetch the stored secret
       const rows = await db
@@ -926,6 +969,7 @@ export const authRouter = t.router({
 
       // Mark TOTP code as used to prevent replay attacks
       await markTOTPCodeUsed(ctx.user.id, input.code);
+      await clearMFAAttempts(ctx.user.id);
 
       // Disable MFA and clear secrets
       await db

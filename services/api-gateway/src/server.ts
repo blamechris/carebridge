@@ -7,6 +7,7 @@ import { fastifyTRPCPlugin } from "@trpc/server/adapters/fastify";
 import Redis from "ioredis";
 import { appRouter } from "./router.js";
 import { createContext } from "./context.js";
+import { trpcRequestOptions, globalRequestLimit } from "./trpc-request-options.js";
 import { authMiddleware } from "./middleware/auth.js";
 import { auditMiddleware } from "./middleware/audit.js";
 import { makeAcceptInviteRateLimitHook } from "./middleware/accept-invite-rate-limit.js";
@@ -129,12 +130,7 @@ async function main() {
   const isDev = process.env.NODE_ENV === "development";
   await server.register(rateLimit, {
     global: true,
-    max: (req, _key) => {
-      if (req.url?.startsWith("/trpc/auth.login") || req.url?.startsWith("/trpc/auth.refreshSession")) {
-        return isDev ? 60 : 5;
-      }
-      return 100;
-    },
+    max: (req, _key) => globalRequestLimit(req.url, isDev),
     timeWindow: "1 minute",
     redis: redisClient,
     keyGenerator: (req) => req.ip,
@@ -183,6 +179,7 @@ async function main() {
   await server.register(fastifyTRPCPlugin, {
     prefix: "/trpc",
     trpcOptions: {
+      ...trpcRequestOptions,
       router: appRouter,
       createContext,
     },

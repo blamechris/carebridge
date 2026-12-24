@@ -17,6 +17,7 @@ import type { FastifyRequest, FastifyReply } from "fastify";
 import type Redis from "ioredis";
 import { getDb, auditLog } from "@carebridge/db-schema";
 import crypto from "node:crypto";
+import { resolveTrpcProcedures } from "./trpc-procedure.js";
 
 export const PATIENT_READ_WINDOW_SECONDS = 60;
 export const PATIENT_READ_KEY_PREFIX = "ratelimit:patientRead:";
@@ -26,13 +27,13 @@ export const PATIENT_READ_DEFAULTS = {
   getById: 120,
 } as const;
 
-/** URL prefixes for the two rate-limited procedures. */
+/** Procedure names for the two rate-limited procedures. */
 const PROCEDURE_MATCHERS: Array<{
-  prefix: string;
+  name: string;
   procedure: keyof typeof PATIENT_READ_DEFAULTS;
 }> = [
-  { prefix: "/trpc/patients.getSummary", procedure: "getSummary" },
-  { prefix: "/trpc/patients.getById", procedure: "getById" },
+  { name: "patients.getSummary", procedure: "getSummary" },
+  { name: "patients.getById", procedure: "getById" },
 ];
 
 /** Audit event shape emitted when a rate limit is exceeded. */
@@ -97,12 +98,14 @@ export function makePatientReadRateLimitHook(
     req: FastifyRequest,
     reply: FastifyReply,
   ): Promise<FastifyReply | void> {
-    // Identify which procedure (if any) this request targets.
+    // Identify which procedure (if any) this request targets. When several
+    // are named, the one with the lowest limit applies.
+    const named = resolveTrpcProcedures(req.url);
     let procedure: string | undefined;
     for (const m of PROCEDURE_MATCHERS) {
-      if (req.url?.startsWith(m.prefix)) {
+      if (!named.includes(m.name)) continue;
+      if (!procedure || limits[m.procedure]! < limits[procedure]!) {
         procedure = m.procedure;
-        break;
       }
     }
     if (!procedure) return;

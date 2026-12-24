@@ -41,6 +41,26 @@ vi.mock("ioredis", () => {
       return deleted;
     }
 
+    async incr(key: string): Promise<number> {
+      const entry = redisStore.get(key);
+      const next = Number(entry?.value ?? 0) + 1;
+      redisStore.set(key, { value: String(next), expiresAt: entry?.expiresAt ?? Infinity });
+      return next;
+    }
+
+    async expire(key: string, seconds: number): Promise<number> {
+      const entry = redisStore.get(key);
+      if (!entry) return 0;
+      entry.expiresAt = Date.now() + seconds * 1000;
+      return 1;
+    }
+
+    async ttl(key: string): Promise<number> {
+      const entry = redisStore.get(key);
+      if (!entry) return -2;
+      return entry.expiresAt === Infinity ? -1 : Math.ceil((entry.expiresAt - Date.now()) / 1000);
+    }
+
     async exists(key: string): Promise<number> {
       const entry = redisStore.get(key);
       if (!entry) return 0;

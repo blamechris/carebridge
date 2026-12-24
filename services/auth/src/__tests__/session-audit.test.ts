@@ -225,6 +225,15 @@ vi.mock("ioredis", () => ({
     async del() {
       return 1;
     }
+    async incr() {
+      return 1;
+    }
+    async expire() {
+      return 1;
+    }
+    async ttl() {
+      return 900;
+    }
   },
 }));
 
