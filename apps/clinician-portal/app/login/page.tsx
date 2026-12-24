@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import type { UserRole } from "@carebridge/shared-types";
 import { useAuth } from "@/lib/auth";
@@ -19,7 +19,15 @@ export default function LoginPage() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const router = useRouter();
-  const { setSession } = useAuth();
+  const { setSession, isAuthenticated } = useAuth();
+
+  // A clinician who is already signed in (for example after following an old
+  // /login link or pressing Back) goes to the dashboard instead of seeing the
+  // sign-in form again. isAuthenticated is only true once the stored session
+  // has been restored and verified with the server.
+  useEffect(() => {
+    if (isAuthenticated) router.replace("/");
+  }, [isAuthenticated, router]);
 
   async function handleCredentials(e: React.FormEvent) {
     e.preventDefault();
