@@ -4,6 +4,7 @@ import { useState } from "react";
 import { AuthGuard } from "@/lib/auth-guard";
 import { useAuth } from "@/lib/auth";
 import { trpc } from "@/lib/trpc";
+import { localDateString, shiftDateString } from "@/lib/schedule-date";
 
 /**
  * Clinician Schedule View.
@@ -37,10 +38,7 @@ function statusColor(status: string): string {
 
 function ScheduleContent() {
   const { user } = useAuth();
-  const [selectedDate, setSelectedDate] = useState(() => {
-    const today = new Date();
-    return today.toISOString().split("T")[0];
-  });
+  const [selectedDate, setSelectedDate] = useState(() => localDateString());
 
   const providerId = user?.id ?? "";
 
@@ -91,9 +89,7 @@ function ScheduleContent() {
   })();
 
   function navigateDate(delta: number) {
-    const d = new Date(selectedDate);
-    d.setDate(d.getDate() + delta);
-    setSelectedDate(d.toISOString().split("T")[0]);
+    setSelectedDate((current) => shiftDateString(current, delta));
   }
 
   return (
@@ -113,7 +109,10 @@ function ScheduleContent() {
         <input
           type="date"
           value={selectedDate}
-          onChange={(e) => setSelectedDate(e.target.value)}
+          onChange={(e) => {
+            // A cleared date input reports ""; keep the last valid date.
+            if (e.target.value) setSelectedDate(e.target.value);
+          }}
           style={{
             backgroundColor: "#1a1a1a",
             border: "1px solid #333",
@@ -131,7 +130,7 @@ function ScheduleContent() {
         </button>
         <button
           className="btn btn-ghost btn-sm"
-          onClick={() => setSelectedDate(new Date().toISOString().split("T")[0])}
+          onClick={() => setSelectedDate(localDateString())}
           style={{ marginLeft: 8 }}
         >
           Today

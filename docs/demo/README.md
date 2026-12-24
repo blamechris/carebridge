@@ -128,7 +128,7 @@ Switch to the clinician window.
 | --- | --- | --- | --- | --- |
 | 7 | Show the clinician sign-in page, then sign in as `avery.placeholder@demo.carebridge.test`. | "This is Dr. Placeholder, Juniper's oncologist. Same banner here." | Banner on the clinician app too. | [07](screenshots/07-clinician-login.png) |
 | 8 | Click **Patients**. | "Her panel of four patients." | Patient list with names, MRNs and dates of birth. | [08](screenshots/08-clinician-patients.png) |
-| 9 | Click **Schedule**. If the date box does not show today's date, type today's date in it. | "Today she sees Thistle at 9 and Juniper at 10, for the new headache." | Today's appointments in normal clinic hours. | [09](screenshots/09-clinician-schedule.png) |
+| 9 | Click **Schedule**. | "Today she sees Thistle at 9 and Juniper at 10, for the new headache." | Today's appointments in normal clinic hours. | [09](screenshots/09-clinician-schedule.png) |
 | 10 | Open Juniper from **Patients**. | "Cancer, a clot in the leg, a sulfa allergy, and her care team." | The chart overview: diagnoses, allergies, care team. | [10](screenshots/10-clinician-juniper-overview.png) |
 | 11 | Click the **Labs** tab. | "The same D-dimer the patient saw." | Clinician and patient see the same results. | [11](screenshots/11-clinician-juniper-labs.png) |
 | 12 | Click the **AI Flags** tab. | "The safety net. Nobody asked it a question. It saw a cancer patient with a clot and a new headache and raised a critical flag: elevated stroke risk, get neurology and imaging, and be careful with contrast because she is on a blood thinner." | A critical AI-oversight flag with a recommended action. The flag is pre-loaded for Juniper. | [12](screenshots/12-clinician-juniper-critical-flag.png) |
@@ -158,7 +158,6 @@ These are known product issues, not demo bugs. The script avoids them; do not cl
 - **Patient labs page bounces to login when opened by URL.** `/labs` sends you back to sign-in if you type the address. Reach it with the dashboard button (as in step 4). The other patient pages can be opened directly.
 - **Rate limit.** The API gateway allows 100 requests a minute per address. A person never hits it; the automated run does, so it waits between sections. If you see "Unable to transform response from server" or are suddenly sent to sign-in, wait about 20 seconds and try again.
 - **Clinician login card** sits a little off-centre, and the clinician inbox labels patients as "Patient 2c6eb801" rather than by name. Say "this is the flagged patient" and open the chart from the Patients list.
-- **Schedule date.** The schedule's date box starts on today's date in UTC, so in the evening (Pacific time) it shows tomorrow. Type today's date, as in step 9.
 - **Extra info flag.** Each patient with a flag also gets an "AI review unavailable" info flag, because the language-model step is deliberately off. It is expected.
 - **Patient "Upcoming" list** hides a visit once its time has passed, so Juniper's "today" visit may sit under Past if you present in the afternoon.
 

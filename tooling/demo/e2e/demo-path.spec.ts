@@ -60,7 +60,7 @@ async function login(page: Page, base: string, user: string, landing: RegExp) {
   }
 }
 
-/** Local calendar date as YYYY-MM-DD (the schedule's date box defaults to the UTC date). */
+/** Local calendar date as YYYY-MM-DD (the date the schedule's date box should start on). */
 function localDate(): string {
   const d = new Date();
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -126,9 +126,9 @@ test("clinician portal: Dr. Placeholder reviews Juniper", async ({ page }) => {
   }
   await shot(page, "08-clinician-patients");
 
-  // 09 today's schedule (set explicitly to the local date, see presenter notes)
+  // 09 today's schedule: the date box starts on the local date
   await page.goto(`${CLINICIAN}/schedule`);
-  await page.locator("input[type=date]").fill(localDate());
+  await expect(page.locator("input[type=date]")).toHaveValue(localDate());
   await expect(page.getByText("Evaluate new headache")).toBeVisible();
   await expect(page.getByText("Pemetrexed cycle review")).toBeVisible();
   await page.getByRole("heading", { name: "My Schedule" }).click(); // take focus off the date box
