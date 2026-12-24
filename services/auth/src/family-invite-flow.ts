@@ -39,6 +39,11 @@ const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const INVITE_TOKEN_BYTES = 32;
 const INVITE_TOKEN_HEX_LENGTH = INVITE_TOKEN_BYTES * 2;
 
+/** SHA-256 hex digest of an invite token; this is the value stored at rest. */
+function hashInviteToken(token: string): string {
+  return crypto.createHash("sha256").update(token).digest("hex");
+}
+
 function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
@@ -141,7 +146,8 @@ export async function createFamilyInvite(
     invitee_email: normalizedInvitee,
     relationship_type: relationshipType,
     status: "pending",
-    token,
+    // Only the digest is stored; the plain token is returned to the caller once.
+    token: hashInviteToken(token),
     expires_at: expiresAt,
     created_at: now,
     updated_at: now,
@@ -183,6 +189,10 @@ export async function createFamilyInvite(
  *   - Re-verify the returned row's token with `crypto.timingSafeEqual` as
  *     defense-in-depth on top of the indexed DB equality check.
  *   - Log every failed attempt to `audit_log` for security monitoring.
+ *
+ * Recipient match: the accepting account must be active, hold the
+ * `family_caregiver` role and use the invited email (trimmed,
+ * case-insensitive). Otherwise the call fails like an unknown invite.
  */
 export async function acceptFamilyInvite(
   inviteToken: string,
@@ -205,19 +215,35 @@ export async function acceptFamilyInvite(
   return db.transaction(async (tx) => {
     // Lock the invite row so concurrent accepts serialize through here.
     // Expired rows are filtered at the SQL layer so they are never loaded
-    // into application memory.
-    const [invite] = await tx
-      .select()
-      .from(familyInvites)
-      .where(
-        and(
-          eq(familyInvites.token, inviteToken),
-          eq(familyInvites.status, "pending"),
-          gt(familyInvites.expires_at, now),
-        ),
-      )
-      .for("update")
-      .limit(1);
+    // into application memory. Invites are stored as the SHA-256 digest of
+    // the issued token, so look up by the digest of the presented token.
+    const findPendingInvite = async (storedValue: string) => {
+      const [row] = await tx
+        .select()
+        .from(familyInvites)
+        .where(
+          and(
+            eq(familyInvites.token, storedValue),
+            eq(familyInvites.status, "pending"),
+            gt(familyInvites.expires_at, now),
+          ),
+        )
+        .for("update")
+        .limit(1);
+      return row;
+    };
+
+    const hashedToken = hashInviteToken(inviteToken);
+    let invite = await findPendingInvite(hashedToken);
+    let matchedStoredValue = hashedToken;
+
+    if (!invite) {
+      // Invites created before tokens were stored hashed hold the token as
+      // issued. This fallback can be removed once every such invite has
+      // passed INVITE_TTL_MS (7 days after this change is deployed).
+      invite = await findPendingInvite(inviteToken);
+      matchedStoredValue = inviteToken;
+    }
 
     if (!invite) {
       await recordFailedAcceptAttempt(caregiverId, "not_found_or_expired");
@@ -230,7 +256,7 @@ export async function acceptFamilyInvite(
     // Defense-in-depth: even after the indexed DB match, verify the returned
     // token in constant time. Guards against a caching/replication layer
     // ever returning a row whose token differs from the query input.
-    if (!timingSafeTokenEqual(invite.token as string, inviteToken)) {
+    if (!timingSafeTokenEqual(invite.token as string, matchedStoredValue)) {
       await recordFailedAcceptAttempt(caregiverId, "token_mismatch");
       throw new TRPCError({
         code: "NOT_FOUND",
@@ -244,6 +270,35 @@ export async function acceptFamilyInvite(
       throw new TRPCError({
         code: "BAD_REQUEST",
         message: "You cannot accept your own family access invite.",
+      });
+    }
+
+    // The invite is for one recipient: the accepting account must be an
+    // active caregiver account registered with the invited email. Any other
+    // account gets the same response as an unknown invite, and the invite
+    // stays pending for its recipient.
+    const [accepting] = await tx
+      .select({
+        id: users.id,
+        email: users.email,
+        role: users.role,
+        is_active: users.is_active,
+      })
+      .from(users)
+      .where(eq(users.id, caregiverId))
+      .limit(1);
+
+    const refusalReason = !accepting || accepting.is_active !== true || accepting.role !== "family_caregiver"
+      ? "role_not_caregiver"
+      : normalizeEmail(accepting.email) !== normalizeEmail(invite.invitee_email)
+        ? "recipient_mismatch"
+        : null;
+
+    if (refusalReason) {
+      await recordFailedAcceptAttempt(caregiverId, refusalReason);
+      throw new TRPCError({
+        code: "NOT_FOUND",
+        message: "Invalid or expired invite.",
       });
     }
 
@@ -494,8 +549,20 @@ export async function listFamilyRelationships(patientId: string) {
 
 export async function listFamilyInvites(patientId: string) {
   const db = getDb();
+  // The stored token value is never returned to clients.
   return db
-    .select()
+    .select({
+      id: familyInvites.id,
+      patient_id: familyInvites.patient_id,
+      invitee_email: familyInvites.invitee_email,
+      relationship_type: familyInvites.relationship_type,
+      status: familyInvites.status,
+      access_scopes: familyInvites.access_scopes,
+      expires_at: familyInvites.expires_at,
+      cancelled_at: familyInvites.cancelled_at,
+      created_at: familyInvites.created_at,
+      updated_at: familyInvites.updated_at,
+    })
     .from(familyInvites)
     .where(
       and(
