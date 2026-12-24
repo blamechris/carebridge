@@ -65,6 +65,10 @@ vi.mock("@carebridge/epic-connector", () => {
   }
   return {
     beginLaunch: beginLaunchMock,
+    isAllowedIssuer: () => true,
+    loadIssuerPolicy: () => ({}),
+    LaunchStateError: class LaunchStateError extends Error {},
+    UnsupportedIssuerError: class UnsupportedIssuerError extends Error {},
     completeLaunch: vi.fn(),
     InMemoryLaunchStateStore,
     RedisLaunchStateStore,

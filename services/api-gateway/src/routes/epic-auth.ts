@@ -29,12 +29,24 @@ import {
   completeLaunch,
   RedisLaunchStateStore,
   InMemoryLaunchStateStore,
+  isAllowedIssuer,
+  loadIssuerPolicy,
+  LaunchStateError,
+  UnsupportedIssuerError,
   type LaunchStateStore,
   type RedisLike,
 } from "@carebridge/epic-connector";
 import { createLogger } from "@carebridge/logger";
 
 const log = createLogger("epic-auth-routes");
+
+/** Roles that may start an Epic launch (clinician-facing integration). */
+const LAUNCH_ROLES: ReadonlySet<string> = new Set([
+  "physician",
+  "specialist",
+  "nurse",
+  "admin",
+]);
 
 /**
  * Sentinel origin used to parse a candidate redirect as a URL relative to
@@ -153,12 +165,19 @@ export function registerEpicAuthRoutes(
       if (!request.user) {
         return reply.code(401).send({ error: "authentication_required" });
       }
+      if (!LAUNCH_ROLES.has(request.user.role)) {
+        return reply.code(403).send({ error: "Forbidden" });
+      }
       const iss = request.query.iss;
       if (!iss) {
         return reply.code(400).send({
           error: "missing_iss",
           message: "Provide ?iss=<Epic FHIR base URL>",
         });
+      }
+
+      if (!isAllowedIssuer(iss, loadIssuerPolicy())) {
+        return reply.code(400).send({ error: "Unsupported issuer" });
       }
 
       // #1185 — Validate `redirect` BEFORE we persist anything to launch
@@ -190,15 +209,15 @@ export function registerEpicAuthRoutes(
         );
         return reply.redirect(authorizeUrl);
       } catch (err) {
+        if (err instanceof UnsupportedIssuerError) {
+          return reply.code(400).send({ error: "Unsupported issuer" });
+        }
         log.error("Epic App Launch begin failed", {
           userId: request.user.id,
           iss,
           error: err instanceof Error ? err.message : String(err),
         });
-        return reply.code(502).send({
-          error: "epic_discovery_failed",
-          message: err instanceof Error ? err.message : "unknown error",
-        });
+        return reply.code(502).send({ error: "Epic launch failed" });
       }
     },
   );
@@ -246,10 +265,13 @@ export function registerEpicAuthRoutes(
         log.error("Epic App Launch callback failed", {
           error: err instanceof Error ? err.message : String(err),
         });
-        return reply.code(400).send({
-          error: "epic_callback_failed",
-          message: err instanceof Error ? err.message : "unknown error",
-        });
+        if (err instanceof LaunchStateError) {
+          return reply.code(400).send({
+            error: "epic_callback_failed",
+            message: err.message,
+          });
+        }
+        return reply.code(502).send({ error: "Epic launch failed" });
       }
     },
   );

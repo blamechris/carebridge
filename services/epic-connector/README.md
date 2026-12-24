@@ -80,6 +80,30 @@ EPIC_MEDICATION_REQUEST_STATUS=completed
 EPIC_MEDICATION_REQUEST_STATUS=active,on-hold,completed
 ```
 
+## App Launch issuers
+
+`GET /auth/epic/authorize` is available to physician, specialist, nurse and
+admin users. The launch proceeds only when `iss` is a configured issuer;
+anything else is answered `400 {"error":"Unsupported issuer"}` with no
+outbound request.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `EPIC_FHIR_BASE_URL` | Epic sandbox base | Always an allowed issuer. |
+| `EPIC_ALLOWED_ISSUERS` | empty | Comma-separated additional issuers. |
+| `EPIC_ALLOWED_ENDPOINT_ORIGINS` | empty | Comma-separated origins, besides those of the allowed issuers, that `authorization_endpoint` / `token_endpoint` may use. |
+
+Issuers are compared after normalisation (lower-case host, default port
+removed, trailing slash ignored); URLs with userinfo, query or fragment do not
+match. Issuers and discovery endpoints must be https. `http://localhost` and
+`http://127.0.0.1` are accepted when explicitly listed and `NODE_ENV` is not
+`production`.
+
+Discovery uses a 5 s time bound, does not follow redirects, and reads at most
+64 KB of JSON. The token request uses a 10 s bound and does not follow
+redirects. Any discovery or token failure is answered
+`502 {"error":"Epic launch failed"}`; details go to the server log only.
+
 ## Test
 
 ```bash

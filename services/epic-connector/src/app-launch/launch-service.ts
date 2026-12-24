@@ -13,6 +13,13 @@ import {
   fetchSmartConfiguration,
   type SmartConfiguration,
 } from "../capability.js";
+import {
+  isAllowedEndpoint,
+  isAllowedIssuer,
+  loadIssuerPolicy,
+  UnsupportedIssuerError,
+  type IssuerPolicy,
+} from "../issuer.js";
 import { generatePkcePair } from "./pkce.js";
 import {
   buildAuthorizeUrl,
@@ -28,6 +35,14 @@ import { upsertEpicConnection } from "./connection-repo.js";
 import type { LaunchStateStore, LaunchState } from "./state-store.js";
 
 const log = createLogger("epic-app-launch");
+
+/** The launch state was never issued, has expired, or was already used. */
+export class LaunchStateError extends Error {
+  constructor() {
+    super("Epic App Launch state expired or unknown");
+    this.name = "LaunchStateError";
+  }
+}
 
 const STATE_TTL_SECONDS = 600; // 10 minutes — the user has to finish OAuth in that window
 
@@ -48,6 +63,8 @@ export interface BeginLaunchArgs {
   scopes?: readonly string[];
   /** Override the discovery fetch for tests. */
   fetchImpl?: typeof fetch;
+  /** Override the issuer policy (defaults to the one built from process env). */
+  issuerPolicy?: IssuerPolicy;
   /** Override random bytes (test-only — predictable state values). */
   rng?: (size: number) => Buffer;
 }
@@ -67,7 +84,11 @@ export async function beginLaunch(
   args: BeginLaunchArgs,
   store: LaunchStateStore,
 ): Promise<BeginLaunchResult> {
-  const smart = await fetchSmartConfiguration(args.iss, args.fetchImpl);
+  const policy = args.issuerPolicy ?? loadIssuerPolicy();
+  if (!isAllowedIssuer(args.iss, policy)) throw new UnsupportedIssuerError();
+  const smart = await fetchSmartConfiguration(args.iss, args.fetchImpl, {
+    policy,
+  });
   if (!smart.authorization_endpoint) {
     throw new Error(
       `SMART configuration at ${args.iss} is missing authorization_endpoint — ` +
@@ -130,6 +151,8 @@ export interface CompleteLaunchArgs {
   redirectUri: string;
   /** Override for tests. */
   fetchImpl?: typeof fetch;
+  /** Override the issuer policy (defaults to the one built from process env). */
+  issuerPolicy?: IssuerPolicy;
 }
 
 export interface CompleteLaunchResult {
@@ -159,11 +182,19 @@ export async function completeLaunch(
 ): Promise<CompleteLaunchResult> {
   const launchState = await store.get(args.state);
   if (!launchState) {
-    throw new Error("Epic App Launch state expired or unknown");
+    throw new LaunchStateError();
   }
   // Single-use — drop the state before we even attempt the token
   // exchange so a leaked code can't be replayed.
   await store.delete(args.state);
+
+  const policy = args.issuerPolicy ?? loadIssuerPolicy();
+  if (
+    !isAllowedIssuer(launchState.iss, policy) ||
+    !isAllowedEndpoint(launchState.tokenUrl, launchState.iss, policy)
+  ) {
+    throw new UnsupportedIssuerError();
+  }
 
   const tokens = await exchangeAuthorizationCode({
     tokenUrl: launchState.tokenUrl,

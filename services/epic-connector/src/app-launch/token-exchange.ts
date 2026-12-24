@@ -14,6 +14,8 @@ import { createLogger } from "@carebridge/logger";
 
 const log = createLogger("epic-app-launch-token");
 
+export const TOKEN_EXCHANGE_TIMEOUT_MS = 10_000;
+
 export interface ExchangeArgs {
   tokenUrl: string;
   code: string;
@@ -22,6 +24,8 @@ export interface ExchangeArgs {
   codeVerifier: string;
   /** Override for tests. Defaults to global fetch. */
   fetchImpl?: typeof fetch;
+  /** Request time bound; defaults to {@link TOKEN_EXCHANGE_TIMEOUT_MS}. */
+  timeoutMs?: number;
 }
 
 /**
@@ -73,6 +77,8 @@ export async function exchangeAuthorizationCode(
       Accept: "application/json",
     },
     body: body.toString(),
+    redirect: "error",
+    signal: AbortSignal.timeout(args.timeoutMs ?? TOKEN_EXCHANGE_TIMEOUT_MS),
   });
 
   if (!response.ok) {
