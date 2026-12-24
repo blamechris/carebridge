@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import { useAuth } from "@/lib/auth";
+import { AuthGuard } from "@carebridge/portal-shared/auth-guard";
 import { trpc } from "@/lib/trpc";
 import { useMyPatientRecord } from "@/lib/use-my-patient";
 
@@ -14,8 +14,7 @@ const NOTE_TYPE_LABELS: Record<string, string> = {
   consult: "Consultation Note",
 };
 
-export default function NotesPage() {
-  const { user } = useAuth();
+function NotesContent() {
   const router = useRouter();
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
@@ -25,11 +24,6 @@ export default function NotesPage() {
     { patientId: myRecord?.id ?? "" },
     { enabled: !!myRecord },
   );
-
-  if (!user) {
-    router.push("/login");
-    return null;
-  }
 
   // Only show signed and cosigned notes (not drafts) — Open Notes compliance
   const allNotes = notesQuery.data ?? [];
@@ -157,5 +151,13 @@ export default function NotesPage() {
         );
       })}
     </div>
+  );
+}
+
+export default function NotesPage() {
+  return (
+    <AuthGuard>
+      <NotesContent />
+    </AuthGuard>
   );
 }

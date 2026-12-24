@@ -155,7 +155,7 @@ Stop with Ctrl-C in the `pnpm demo` terminal; everything is deleted.
 
 These are known product issues, not demo bugs. The script avoids them; do not click into them live.
 
-- **Patient pages that bounce to login when opened by URL.** `/notes`, `/health-info`, `/health-summary` and `/labs` send you back to sign-in if you type the address. Reach labs with the dashboard button (as in step 4) and do not show the patient **Notes** page. `/appointments`, `/messages` and `/symptoms` can be opened directly.
+- **Patient labs page bounces to login when opened by URL.** `/labs` sends you back to sign-in if you type the address. Reach it with the dashboard button (as in step 4). The other patient pages can be opened directly.
 - **Rate limit.** The API gateway allows 100 requests a minute per address. A person never hits it; the automated run does, so it waits between sections. If you see "Unable to transform response from server" or are suddenly sent to sign-in, wait about 20 seconds and try again.
 - **Clinician login card** sits a little off-centre, and the clinician inbox labels patients as "Patient 2c6eb801" rather than by name. Say "this is the flagged patient" and open the chart from the Patients list.
 - **Schedule date.** The schedule's date box starts on today's date in UTC, so in the evening (Pacific time) it shows tomorrow. Type today's date, as in step 9.
