@@ -24,7 +24,7 @@ import {
 import { and, eq, isNull } from "drizzle-orm";
 import crypto from "node:crypto";
 import type { Context } from "../context.js";
-import { assertCareTeamAccess } from "../middleware/rbac.js";
+import { PatientAccess, enforcePatientAccess } from "../middleware/patient-access.js";
 
 const t = initTRPC.context<Context>().create();
 
@@ -49,44 +49,6 @@ function assertCanManageCareTeam(user: NonNullable<Context["user"]>): void {
     throw new TRPCError({
       code: "FORBIDDEN",
       message: "Only physicians, specialists, and admins can manage care teams",
-    });
-  }
-}
-
-/**
- * HIPAA minimum-necessary access check — mirrors the helper used by every
- * other patient-scoped router (clinical-data, clinical-notes, patient-records,
- * fhir, ai-oversight). Role gating (`assertCanManageCareTeam`) governs *what*
- * a user can do; this gate governs *which patients* they can do it to.
- *
- * - admins bypass (unrestricted cross-patient access)
- * - patients never reach here (role gate rejects first), but kept consistent
- * - clinicians must have an active `careTeamAssignments` row for the patient
- */
-async function enforcePatientAccess(
-  user: NonNullable<Context["user"]>,
-  patientId: string,
-  clientIp?: string | null,
-): Promise<void> {
-  if (user.role === "admin") return;
-
-  if (user.role === "patient") {
-    if (user.id !== patientId) {
-      throw new TRPCError({
-        code: "FORBIDDEN",
-        message: "Access denied: patients may only access their own records",
-      });
-    }
-    return;
-  }
-
-  // clientIp flows through to the emergency_access_used audit row for
-  // HIPAA § 164.312(b) completeness.
-  const hasAccess = await assertCareTeamAccess(user.id, patientId, clientIp);
-  if (!hasAccess) {
-    throw new TRPCError({
-      code: "FORBIDDEN",
-      message: "Access denied: no active care-team assignment for this patient",
     });
   }
 }
@@ -146,7 +108,7 @@ export const careTeamRbacRouter = t.router({
     .input(addCareTeamMemberSchema)
     .mutation(async ({ ctx, input }) => {
       assertCanManageCareTeam(ctx.user);
-      await enforcePatientAccess(ctx.user, input.patient_id, ctx.clientIp);
+      await enforcePatientAccess(ctx.user, input.patient_id, PatientAccess.manageCareTeam, ctx.clientIp);
       const db = getDb();
 
       // Idempotency check BEFORE the transaction: if an active row already
@@ -246,7 +208,12 @@ export const careTeamRbacRouter = t.router({
       // Patient is resolved from the member row — mirrors the pattern used in
       // clinical-data.medications.update where the resource id is the only
       // input and patient_id is looked up before the access check.
-      await enforcePatientAccess(ctx.user, existing.patient_id as string, ctx.clientIp);
+      await enforcePatientAccess(
+        ctx.user,
+        existing.patient_id as string,
+        PatientAccess.manageCareTeam,
+        ctx.clientIp,
+      );
 
       // Idempotency (#881): if already inactive, treat as a 200 no-op per
       // REST idempotent-DELETE semantics. Crucially we do NOT overwrite the
@@ -304,7 +271,12 @@ export const careTeamRbacRouter = t.router({
         });
       }
 
-      await enforcePatientAccess(ctx.user, existing.patient_id as string, ctx.clientIp);
+      await enforcePatientAccess(
+        ctx.user,
+        existing.patient_id as string,
+        PatientAccess.manageCareTeam,
+        ctx.clientIp,
+      );
 
       const patch: Record<string, unknown> = { role: input.role };
       if (input.specialty !== undefined) patch.specialty = input.specialty;
@@ -351,7 +323,7 @@ export const careTeamRbacRouter = t.router({
       .input(grantCareTeamAssignmentSchema)
       .mutation(async ({ ctx, input }) => {
         assertCanManageCareTeam(ctx.user);
-        await enforcePatientAccess(ctx.user, input.patient_id, ctx.clientIp);
+        await enforcePatientAccess(ctx.user, input.patient_id, PatientAccess.manageCareTeam, ctx.clientIp);
         const db = getDb();
 
         // Idempotency (#881): if an active assignment exists for this
@@ -421,7 +393,12 @@ export const careTeamRbacRouter = t.router({
           });
         }
 
-        await enforcePatientAccess(ctx.user, existing.patient_id as string, ctx.clientIp);
+        await enforcePatientAccess(
+        ctx.user,
+        existing.patient_id as string,
+        PatientAccess.manageCareTeam,
+        ctx.clientIp,
+      );
 
         // Idempotency (#881): already revoked → 200 no-op. Preserve the
         // original `removed_at` so the audit trail of WHEN access was

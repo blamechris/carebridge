@@ -11,7 +11,7 @@ import { z } from "zod";
 import { TRPCError, initTRPC } from "@trpc/server";
 import { fhirGatewayRouter, fhirBundleSchema } from "@carebridge/fhir-gateway";
 import type { Context } from "../context.js";
-import { assertCareTeamAccess } from "../middleware/rbac.js";
+import { PatientAccess, enforcePatientAccess } from "../middleware/patient-access.js";
 
 const t = initTRPC.context<Context>().create();
 
@@ -24,34 +24,6 @@ const isAuthenticated = t.middleware(({ ctx, next }) => {
 
 const protectedProcedure = t.procedure.use(isAuthenticated);
 
-async function enforcePatientAccess(
-  user: NonNullable<Context["user"]>,
-  patientId: string,
-  clientIp?: string | null,
-): Promise<void> {
-  if (user.role === "admin") return;
-
-  if (user.role === "patient") {
-    if (user.id !== patientId) {
-      throw new TRPCError({
-        code: "FORBIDDEN",
-        message: "Access denied: patients may only access their own records",
-      });
-    }
-    return;
-  }
-
-  // clientIp flows through to the emergency_access_used audit row for
-  // HIPAA § 164.312(b) completeness.
-  const hasAccess = await assertCareTeamAccess(user.id, patientId, clientIp);
-  if (!hasAccess) {
-    throw new TRPCError({
-      code: "FORBIDDEN",
-      message: "Access denied: no active care-team assignment for this patient",
-    });
-  }
-}
-
 // Delegate to the underlying fhir-gateway router. The raw router now
 // requires an authenticated user in its own context as defense-in-depth
 // (see services/fhir-gateway/src/router.ts), so we thread ctx.user through
@@ -60,7 +32,7 @@ export const fhirRbacRouter = t.router({
   exportPatient: protectedProcedure
     .input(z.object({ patientId: z.string() }))
     .query(async ({ ctx, input }) => {
-      await enforcePatientAccess(ctx.user, input.patientId, ctx.clientIp);
+      await enforcePatientAccess(ctx.user, input.patientId, PatientAccess.readFullRecord, ctx.clientIp);
       const caller = fhirGatewayRouter.createCaller({
         user: ctx.user,
         rbacVerified: true,
@@ -72,7 +44,7 @@ export const fhirRbacRouter = t.router({
   getByPatient: protectedProcedure
     .input(z.object({ patientId: z.string(), resourceType: z.string().optional() }))
     .query(async ({ ctx, input }) => {
-      await enforcePatientAccess(ctx.user, input.patientId, ctx.clientIp);
+      await enforcePatientAccess(ctx.user, input.patientId, PatientAccess.readFullRecord, ctx.clientIp);
       const caller = fhirGatewayRouter.createCaller({ user: ctx.user, rbacVerified: true });
       return caller.getByPatient(input);
     }),

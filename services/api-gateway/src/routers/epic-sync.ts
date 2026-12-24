@@ -19,7 +19,7 @@ import {
   SUPPORTED_RESOURCE_TYPES,
 } from "@carebridge/epic-connector";
 import type { Context } from "../context.js";
-import { assertCareTeamAccess } from "../middleware/rbac.js";
+import { PatientAccess, enforcePatientAccess } from "../middleware/patient-access.js";
 
 const t = initTRPC.context<Context>().create();
 
@@ -45,31 +45,6 @@ const isAdmin = isAuthenticated.unstable_pipe(({ ctx, next }) => {
   return next({ ctx });
 });
 const adminProcedure = t.procedure.use(isAdmin);
-
-async function enforcePatientAccess(
-  user: NonNullable<Context["user"]>,
-  patientId: string,
-  clientIp?: string | null,
-): Promise<void> {
-  if (user.role === "admin") return;
-  if (user.role === "patient") {
-    if (user.id !== patientId) {
-      throw new TRPCError({
-        code: "FORBIDDEN",
-        message:
-          "Access denied: patients may only access their own sync status",
-      });
-    }
-    return;
-  }
-  const hasAccess = await assertCareTeamAccess(user.id, patientId, clientIp);
-  if (!hasAccess) {
-    throw new TRPCError({
-      code: "FORBIDDEN",
-      message: "Access denied: no active care-team assignment for this patient",
-    });
-  }
-}
 
 const syncResourceTypeSchema = z.enum(
   SUPPORTED_RESOURCE_TYPES as [string, ...string[]],
@@ -142,6 +117,7 @@ export const epicSyncRbacRouter = t.router({
       await enforcePatientAccess(
         ctx.user,
         input.patient_id,
+        PatientAccess.careTeamRead,
         ctx.clientIp ?? null,
       );
       return getAllSyncStatesForPatient(input.patient_id);

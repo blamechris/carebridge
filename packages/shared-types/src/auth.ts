@@ -67,6 +67,7 @@ export type Permission =
   | "write:labs"
   | "read:medications"
   | "write:medications"
+  | "write:procedures"
   | "read:notes"
   | "write:notes"
   | "sign:notes"
@@ -88,6 +89,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, Permission[]> = {
     "read:vitals", "write:vitals",
     "read:labs",
     "read:medications", "write:medications",
+    "write:procedures",
     "read:notes", "write:notes",
     "read:flags", "acknowledge:flags",
   ],
@@ -96,6 +98,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, Permission[]> = {
     "read:vitals", "write:vitals",
     "read:labs", "write:labs",
     "read:medications", "write:medications",
+    "write:procedures",
     "read:notes", "write:notes", "sign:notes",
     "read:flags", "write:flags", "acknowledge:flags",
   ],
@@ -104,6 +107,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, Permission[]> = {
     "read:vitals", "write:vitals",
     "read:labs", "write:labs",
     "read:medications", "write:medications",
+    "write:procedures",
     "read:notes", "write:notes", "sign:notes",
     "read:flags", "write:flags", "acknowledge:flags",
   ],
@@ -112,6 +116,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, Permission[]> = {
     "read:vitals", "write:vitals",
     "read:labs", "write:labs",
     "read:medications", "write:medications",
+    "write:procedures",
     "read:notes", "write:notes", "sign:notes",
     "read:flags", "write:flags", "acknowledge:flags",
     "admin:users", "admin:rules",

@@ -31,7 +31,11 @@ import {
   toFhirAllergyIntolerance,
   toFhirEncounter,
 } from "@carebridge/fhir-gateway";
-import { assertCareTeamAccess } from "../middleware/rbac.js";
+import {
+  PatientAccess,
+  checkPatientAccess,
+  isClinicalRole,
+} from "../middleware/patient-access.js";
 
 const FHIR_JSON = "application/fhir+json";
 
@@ -120,27 +124,13 @@ async function requirePatientAccess(
 
   const user = request.user;
 
-  if (user.role === "admin") return user;
-
-  if (user.role === "patient") {
-    if (user.id !== patientId) {
-      reply
-        .code(403)
-        .type(FHIR_JSON)
-        .send(
-          operationOutcome(
-            "error",
-            "forbidden",
-            "Patients may only access their own records",
-          ),
-        );
-      return null;
-    }
-    return user;
-  }
-
-  const hasAccess = await assertCareTeamAccess(user.id, patientId, request.ip);
-  if (!hasAccess) {
+  const decision = await checkPatientAccess(
+    user,
+    patientId,
+    PatientAccess.readFullRecord,
+    request.ip,
+  );
+  if (!decision.allowed) {
     reply
       .code(403)
       .type(FHIR_JSON)
@@ -148,7 +138,11 @@ async function requirePatientAccess(
         operationOutcome(
           "error",
           "forbidden",
-          "No active care-team assignment for this patient",
+          decision.reason === "not_own_record"
+            ? "Patients may only access their own records"
+            : decision.reason === "care_team_not_assigned"
+              ? "No active care-team assignment for this patient"
+              : "Access denied",
         ),
       );
     return null;
@@ -273,7 +267,7 @@ export function registerFhirRestRoutes(server: FastifyInstance): void {
 
       // Only admins and clinical roles can search across patients; patients
       // restricted to their own record can use /Patient/:id directly.
-      if (request.user.role === "patient") {
+      if (request.user.role !== "admin" && !isClinicalRole(request.user.role)) {
         return reply
           .code(403)
           .type(FHIR_JSON)
@@ -281,7 +275,7 @@ export function registerFhirRestRoutes(server: FastifyInstance): void {
             operationOutcome(
               "error",
               "forbidden",
-              "Patient role may not search across patients",
+              "This role may not search across patients",
             ),
           );
       }
@@ -302,16 +296,13 @@ export function registerFhirRestRoutes(server: FastifyInstance): void {
       // Enforce per-row access for non-admins (RBAC consistent with tRPC).
       const accessible = [] as typeof rows;
       for (const row of rows) {
-        if (request.user.role === "admin") {
-          accessible.push(row);
-          continue;
-        }
-        const ok = await assertCareTeamAccess(
-          request.user.id,
+        const decision = await checkPatientAccess(
+          request.user,
           row.id,
+          PatientAccess.readFullRecord,
           request.ip,
         );
-        if (ok) accessible.push(row);
+        if (decision.allowed) accessible.push(row);
       }
 
       const resources = accessible.map(

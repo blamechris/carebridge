@@ -38,15 +38,15 @@ import {
   updateAllergySchema,
   overrideAllergyFlagSchema,
 } from "@carebridge/shared-types";
-import {
-  hasScope,
-  normaliseScopes,
-  type ScopeToken,
-} from "@carebridge/shared-types";
+import { normaliseScopes, type ScopeToken } from "@carebridge/shared-types";
 import { and, desc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import crypto from "node:crypto";
 import type { Context } from "../context.js";
-import { assertCareTeamAccess } from "../middleware/rbac.js";
+import {
+  PatientAccess,
+  enforcePatientAccess,
+  enforceRolePermission,
+} from "../middleware/patient-access.js";
 
 const t = initTRPC.context<Context>().create();
 
@@ -58,124 +58,6 @@ const isAuthenticated = t.middleware(({ ctx, next }) => {
 });
 
 const protectedProcedure = t.procedure.use(isAuthenticated);
-
-/**
- * Enforce HIPAA minimum-necessary access for a given user / patientId pair.
- * Throws TRPCError(FORBIDDEN) on denial.
- *
- * Role semantics:
- *  - admin: unrestricted, scope-bypass
- *  - patient: own record only (user.patient_id === patientId; user.id fallback
- *    preserved for test fixtures that do not set patient_id). Scope-bypass —
- *    patients viewing their own record are not subject to caregiver scopes.
- *  - family_caregiver: must have an active family_relationships row linking
- *    the caller's user.id to a user whose users.patient_id matches the
- *    requested patient record id. Caregivers never satisfy the clinician
- *    care-team check, so they must be resolved via this path. When
- *    `requiredScope` is provided, the relationship's `access_scopes` array
- *    is checked via `hasScope` — see @carebridge/shared-types#auth for the
- *    superset rules. `null` / empty scope arrays fall back to
- *    `DEFAULT_CAREGIVER_SCOPES` (`["read_only"]`) for backward compat with
- *    rows that predate the column.
- *  - clinicians (physician, specialist, nurse): active care-team assignment.
- *    Scope-bypass — care-team membership is the clinical-minimum-necessary
- *    gate; scopes are caregiver-only.
- *
- * The `requiredScope` parameter is optional — callers that do not pass it
- * get the legacy role-check behaviour. This lets mixed call sites (e.g. a
- * clinician-only mutation that blocks caregiver roles before the access
- * check) skip the scope path without changing existing semantics.
- */
-async function enforcePatientAccess(
-  user: NonNullable<Context["user"]>,
-  patientId: string,
-  requiredScope?: ScopeToken,
-  clientIp?: string | null,
-): Promise<void> {
-  if (user.role === "admin") return;
-
-  if (user.role === "patient") {
-    const ownRecord = user.patient_id ?? user.id;
-    if (ownRecord !== patientId) {
-      throw new TRPCError({
-        code: "FORBIDDEN",
-        message: "Access denied: patients may only access their own records",
-      });
-    }
-    return;
-  }
-
-  if (user.role === "family_caregiver") {
-    const relationship = await findActiveFamilyRelationship(user.id, patientId);
-    if (!relationship) {
-      throw new TRPCError({
-        code: "FORBIDDEN",
-        message:
-          "Access denied: no active family relationship grants access to this patient",
-      });
-    }
-    if (requiredScope !== undefined) {
-      // normaliseScopes is safety-critical: an existing row with a null /
-      // empty access_scopes column must NOT be treated as "all scopes" —
-      // treat it as the minimum safe default and deny anything above
-      // view_summary. See DEFAULT_CAREGIVER_SCOPES.
-      if (!hasScope(normaliseScopes(relationship.access_scopes), requiredScope)) {
-        throw new TRPCError({
-          code: "FORBIDDEN",
-          message: `Access denied: caregiver lacks ${requiredScope} scope`,
-        });
-      }
-    }
-    return;
-  }
-
-  // Clinicians (physician, specialist, nurse) must be on the care team.
-  // clientIp is forwarded so the emergency_access_used audit row written
-  // inside assertCareTeamAccess captures the originating IP (HIPAA § 164.312(b)).
-  const hasAccess = await assertCareTeamAccess(user.id, patientId, clientIp);
-  if (!hasAccess) {
-    throw new TRPCError({
-      code: "FORBIDDEN",
-      message: "Access denied: no active care-team assignment for this patient",
-    });
-  }
-}
-
-/**
- * Resolve the active family_relationships row linking the caregiver to the
- * given patient record, including its `access_scopes` array. Returns null
- * when no active relationship exists.
- *
- * family_relationships.patient_id references users.id (the patient's user
- * account), but requests identify the subject by patients.id, so the query
- * joins through users to close the mapping.
- */
-async function findActiveFamilyRelationship(
-  caregiverUserId: string,
-  patientRecordId: string,
-): Promise<{ id: string; access_scopes: ScopeToken[] | null } | null> {
-  const db = getDb();
-  const [row] = await db
-    .select({
-      id: familyRelationships.id,
-      access_scopes: familyRelationships.access_scopes,
-    })
-    .from(familyRelationships)
-    .innerJoin(users, eq(users.id, familyRelationships.patient_id))
-    .where(
-      and(
-        eq(familyRelationships.caregiver_id, caregiverUserId),
-        eq(users.patient_id, patientRecordId),
-        eq(familyRelationships.status, "active"),
-      ),
-    )
-    .limit(1);
-  if (!row) return null;
-  return {
-    id: row.id,
-    access_scopes: (row.access_scopes ?? null) as ScopeToken[] | null,
-  };
-}
 
 /**
  * HIPAA §164.502(b) minimum-necessary column set for patient list endpoints.
@@ -200,16 +82,12 @@ const patientListColumns = {
 } as const;
 
 export const patientRecordsRbacRouter = t.router({
-  // Administrative: creating a patient record is restricted to non-patient roles.
+  // Creating a patient record is for roles that hold write:patients
+  // (clinical roles and admins).
   create: protectedProcedure
     .input(createPatientSchema)
     .mutation(async ({ ctx, input }) => {
-      if (ctx.user.role === "patient") {
-        throw new TRPCError({
-          code: "FORBIDDEN",
-          message: "Patients cannot create patient records",
-        });
-      }
+      enforceRolePermission(ctx.user, "write:patients");
       const db = getDb();
       const now = new Date().toISOString();
       const mrn_hmac = input.mrn ? hmacForIndex(input.mrn) : undefined;
@@ -228,7 +106,12 @@ export const patientRecordsRbacRouter = t.router({
   update: protectedProcedure
     .input(z.object({ id: z.string().uuid() }).merge(updatePatientSchema))
     .mutation(async ({ ctx, input }) => {
-      await enforcePatientAccess(ctx.user, input.id, undefined, ctx.clientIp);
+      await enforcePatientAccess(
+        ctx.user,
+        input.id,
+        PatientAccess.clinicalWrite("write:patients"),
+        ctx.clientIp,
+      );
       const { id, ...data } = input;
       const db = getDb();
       const mrn_hmac =
@@ -254,7 +137,7 @@ export const patientRecordsRbacRouter = t.router({
     .query(async ({ ctx, input }) => {
       // view_summary: patient record projection falls under the blanket
       // "summary" permit — see resource→scope mapping in #896.
-      await enforcePatientAccess(ctx.user, input.id, "view_summary", ctx.clientIp);
+      await enforcePatientAccess(ctx.user, input.id, PatientAccess.read("view_summary"), ctx.clientIp);
       const db = getDb();
       const [patient] = await db
         .select({
@@ -286,7 +169,7 @@ export const patientRecordsRbacRouter = t.router({
   getSummary: protectedProcedure
     .input(z.object({ id: z.string() }))
     .query(async ({ ctx, input }) => {
-      await enforcePatientAccess(ctx.user, input.id, "view_summary", ctx.clientIp);
+      await enforcePatientAccess(ctx.user, input.id, PatientAccess.read("view_summary"), ctx.clientIp);
       const db = getDb();
       const [patient] = await db
         .select({
@@ -509,7 +392,7 @@ export const patientRecordsRbacRouter = t.router({
       .input(z.object({ patientId: z.string() }))
       .query(async ({ ctx, input }) => {
         // view_summary gates the summary-tier read (diagnoses/allergies/obs).
-        await enforcePatientAccess(ctx.user, input.patientId, "view_summary", ctx.clientIp);
+        await enforcePatientAccess(ctx.user, input.patientId, PatientAccess.read("view_summary"), ctx.clientIp);
         const db = getDb();
         return db
           .select()
@@ -520,25 +403,15 @@ export const patientRecordsRbacRouter = t.router({
     create: protectedProcedure
       .input(createDiagnosisSchema)
       .mutation(async ({ ctx, input }) => {
-        if (ctx.user.role === "patient" || ctx.user.role === "family_caregiver") {
-          throw new TRPCError({
-            code: "FORBIDDEN",
-            message: "Patients cannot create clinical diagnoses",
-          });
-        }
-        await enforcePatientAccess(ctx.user, input.patient_id, undefined, ctx.clientIp);
+        enforceRolePermission(ctx.user, "write:patients", "Patients cannot create clinical diagnoses");
+        await enforcePatientAccess(ctx.user, input.patient_id, PatientAccess.clinicalWrite("write:patients"), ctx.clientIp);
         return createDiagnosis(input);
       }),
 
     update: protectedProcedure
       .input(z.object({ id: z.string().uuid() }).merge(updateDiagnosisSchema))
       .mutation(async ({ ctx, input }) => {
-        if (ctx.user.role === "patient" || ctx.user.role === "family_caregiver") {
-          throw new TRPCError({
-            code: "FORBIDDEN",
-            message: "Patients cannot update clinical diagnoses",
-          });
-        }
+        enforceRolePermission(ctx.user, "write:patients", "Patients cannot update clinical diagnoses");
         const { id, ...data } = input;
         // Look up the diagnosis to get the patient_id for access check
         const db = getDb();
@@ -550,7 +423,7 @@ export const patientRecordsRbacRouter = t.router({
         if (!existing) {
           throw new TRPCError({ code: "NOT_FOUND", message: `Diagnosis ${id} not found` });
         }
-        await enforcePatientAccess(ctx.user, existing.patient_id, undefined, ctx.clientIp);
+        await enforcePatientAccess(ctx.user, existing.patient_id, PatientAccess.clinicalWrite("write:patients"), ctx.clientIp);
         return updateDiagnosis(id, data);
       }),
   }),
@@ -559,7 +432,7 @@ export const patientRecordsRbacRouter = t.router({
     getByPatient: protectedProcedure
       .input(z.object({ patientId: z.string() }))
       .query(async ({ ctx, input }) => {
-        await enforcePatientAccess(ctx.user, input.patientId, "view_summary", ctx.clientIp);
+        await enforcePatientAccess(ctx.user, input.patientId, PatientAccess.read("view_summary"), ctx.clientIp);
         const db = getDb();
         return db
           .select()
@@ -570,25 +443,15 @@ export const patientRecordsRbacRouter = t.router({
     create: protectedProcedure
       .input(createAllergySchema)
       .mutation(async ({ ctx, input }) => {
-        if (ctx.user.role === "patient" || ctx.user.role === "family_caregiver") {
-          throw new TRPCError({
-            code: "FORBIDDEN",
-            message: "Patients cannot create clinical allergies",
-          });
-        }
-        await enforcePatientAccess(ctx.user, input.patient_id, undefined, ctx.clientIp);
+        enforceRolePermission(ctx.user, "write:patients", "Patients cannot create clinical allergies");
+        await enforcePatientAccess(ctx.user, input.patient_id, PatientAccess.clinicalWrite("write:patients"), ctx.clientIp);
         return createAllergy(input);
       }),
 
     update: protectedProcedure
       .input(z.object({ id: z.string().uuid() }).merge(updateAllergySchema))
       .mutation(async ({ ctx, input }) => {
-        if (ctx.user.role === "patient" || ctx.user.role === "family_caregiver") {
-          throw new TRPCError({
-            code: "FORBIDDEN",
-            message: "Patients cannot update clinical allergies",
-          });
-        }
+        enforceRolePermission(ctx.user, "write:patients", "Patients cannot update clinical allergies");
         const { id, ...data } = input;
         const db = getDb();
         const [existing] = await db
@@ -599,7 +462,7 @@ export const patientRecordsRbacRouter = t.router({
         if (!existing) {
           throw new TRPCError({ code: "NOT_FOUND", message: `Allergy ${id} not found` });
         }
-        await enforcePatientAccess(ctx.user, existing.patient_id, undefined, ctx.clientIp);
+        await enforcePatientAccess(ctx.user, existing.patient_id, PatientAccess.clinicalWrite("write:patients"), ctx.clientIp);
         return updateAllergy(id, data);
       }),
 
@@ -654,7 +517,12 @@ export const patientRecordsRbacRouter = t.router({
           });
         }
 
-        await enforcePatientAccess(ctx.user, flag.patient_id, undefined, ctx.clientIp);
+        await enforcePatientAccess(
+          ctx.user,
+          flag.patient_id,
+          PatientAccess.clinicalWrite("write:flags"),
+          ctx.clientIp,
+        );
 
         // If an allergy_id is supplied, verify it belongs to the SAME
         // patient as the flag. This blocks cross-patient override bleed
@@ -779,7 +647,7 @@ export const patientRecordsRbacRouter = t.router({
       .query(async ({ ctx, input }) => {
         // Care-team roster is part of the summary-tier read — a caregiver
         // who can see demographics can see who the patient's providers are.
-        await enforcePatientAccess(ctx.user, input.patientId, "view_summary", ctx.clientIp);
+        await enforcePatientAccess(ctx.user, input.patientId, PatientAccess.read("view_summary"), ctx.clientIp);
         const db = getDb();
         // Issue #1304: the portal renders this list as "Care Team" and was
         // showing raw `provider_id` UUIDs because the roster row carries no
@@ -829,7 +697,7 @@ export const patientRecordsRbacRouter = t.router({
         }),
       )
       .query(async ({ ctx, input }) => {
-        await enforcePatientAccess(ctx.user, input.patientId, "view_summary", ctx.clientIp);
+        await enforcePatientAccess(ctx.user, input.patientId, PatientAccess.read("view_summary"), ctx.clientIp);
         return listObservationsByPatient(input.patientId, input.limit);
       }),
 
@@ -863,20 +731,17 @@ export const patientRecordsRbacRouter = t.router({
         }),
       )
       .mutation(async ({ ctx, input }) => {
-        // Patient-reported observations are an act of first-person self-report.
-        // Family caregivers can *view* the symptom journal (via getByPatient +
-        // enforcePatientAccess) but must never submit entries on the patient's
-        // behalf — the clinical value of this feed depends on the patient
-        // being the author. Enforce server-side so a tampered client can't
-        // bypass the read-only UI.
-        if (ctx.user.role === "family_caregiver") {
-          throw new TRPCError({
-            code: "FORBIDDEN",
-            message:
-              "Family caregivers cannot submit symptom observations on behalf of a patient",
-          });
-        }
-        await enforcePatientAccess(ctx.user, input.patientId, undefined, ctx.clientIp);
+        // Patient-reported observations are first-person self-report.
+        // Family caregivers can *view* the symptom journal (getByPatient)
+        // but never submit entries on the patient's behalf — the clinical
+        // value of this feed depends on the patient being the author. The
+        // selfReport rule admits the patient, the care team and admins.
+        await enforcePatientAccess(
+          ctx.user,
+          input.patientId,
+          PatientAccess.selfReport,
+          ctx.clientIp,
+        );
         return createObservation(input);
       }),
   }),

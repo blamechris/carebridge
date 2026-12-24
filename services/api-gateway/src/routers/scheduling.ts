@@ -7,13 +7,10 @@
  * Patient-ownership enforcement on mutations (HIPAA):
  *  - appointments.create / appointments.cancel both resolve the target
  *    patient record id and run the same access check used by
- *    appointments.listByPatient before touching the database. The check
- *    mirrors patient-records.enforcePatientAccess:
- *      - admin: unrestricted
- *      - patient: own record only
- *      - family_caregiver: active family_relationships row joined through
- *        users.patient_id
- *      - clinicians: active care-team assignment (assertCareTeamAccess)
+ *    appointments.listByPatient before touching the database. The rule
+ *    lives in ../middleware/patient-access.ts (`manageAppointments`): the
+ *    patient, a linked caregiver holding view_appointments, the care team
+ *    and admins.
  */
 
 import { z } from "zod";
@@ -23,16 +20,9 @@ import {
   appointments,
   providerSchedules,
   scheduleBlocks,
-  familyRelationships,
-  users,
 } from "@carebridge/db-schema";
 import { eq, and, gt, gte, lt, lte, desc, ne, sql } from "drizzle-orm";
 import crypto from "node:crypto";
-import {
-  hasScope,
-  normaliseScopes,
-  type ScopeToken,
-} from "@carebridge/shared-types";
 import {
   appointmentTypeSchema,
   cancelReasonSchema,
@@ -43,7 +33,12 @@ import {
 } from "@carebridge/scheduling";
 import { createLogger } from "@carebridge/logger";
 import type { Context } from "../context.js";
-import { assertCareTeamAccess } from "../middleware/rbac.js";
+import {
+  PatientAccess,
+  enforcePatientAccess,
+  isClinicalRole,
+  ownPatientRecordId,
+} from "../middleware/patient-access.js";
 
 const log = createLogger("scheduling");
 
@@ -64,107 +59,13 @@ function providerBookingLock(providerId: string) {
   return sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
 }
 
-/**
- * Resolve the active family_relationships row linking the caregiver to the
- * given patient record, returning its `access_scopes` set for downstream
- * scope enforcement. Null when no active relationship exists.
- */
-async function findActiveFamilyRelationship(
-  caregiverUserId: string,
-  patientRecordId: string,
-): Promise<{ id: string; access_scopes: ScopeToken[] | null } | null> {
-  const db = getDb();
-  const [row] = await db
-    .select({
-      id: familyRelationships.id,
-      access_scopes: familyRelationships.access_scopes,
-    })
-    .from(familyRelationships)
-    .innerJoin(users, eq(users.id, familyRelationships.patient_id))
-    .where(
-      and(
-        eq(familyRelationships.caregiver_id, caregiverUserId),
-        eq(users.patient_id, patientRecordId),
-        eq(familyRelationships.status, "active"),
-      ),
-    )
-    .limit(1);
-  if (!row) return null;
-  return {
-    id: row.id,
-    access_scopes: (row.access_scopes ?? null) as ScopeToken[] | null,
-  };
-}
-
-/**
- * Enforce HIPAA minimum-necessary access for a given user / patientId pair
- * on scheduling procedures. Throws TRPCError(FORBIDDEN) on denial.
- *
- * Role semantics mirror patient-records.enforcePatientAccess. The optional
- * `requiredScope` is used for caregiver read procedures — appointments
- * require `view_appointments` per the resource→scope mapping in #896.
- */
-async function enforcePatientAccess(
-  user: NonNullable<Context["user"]>,
-  patientId: string,
-  requiredScope?: ScopeToken,
-  clientIp?: string | null,
-): Promise<void> {
-  if (user.role === "admin") return;
-
-  if (user.role === "patient") {
-    // user.patient_id is the canonical mapping; fall back to user.id for
-    // test fixtures that use the user id as the patient record id.
-    const ownRecord = user.patient_id ?? user.id;
-    if (ownRecord !== patientId) {
-      throw new TRPCError({
-        code: "FORBIDDEN",
-        message: "Access denied: patients may only manage their own appointments",
-      });
-    }
-    return;
-  }
-
-  if (user.role === "family_caregiver") {
-    const relationship = await findActiveFamilyRelationship(user.id, patientId);
-    if (!relationship) {
-      throw new TRPCError({
-        code: "FORBIDDEN",
-        message:
-          "Access denied: no active family relationship grants access to this patient",
-      });
-    }
-    if (requiredScope !== undefined) {
-      const scopes = normaliseScopes(relationship.access_scopes);
-      if (!hasScope(scopes, requiredScope)) {
-        throw new TRPCError({
-          code: "FORBIDDEN",
-          message: `Access denied: caregiver lacks ${requiredScope} scope`,
-        });
-      }
-    }
-    return;
-  }
-
-  // Clinicians (physician, specialist, nurse) must be on the care team.
-  // clientIp flows through to the emergency_access_used audit row for
-  // HIPAA § 164.312(b) completeness.
-  const hasAccess = await assertCareTeamAccess(user.id, patientId, clientIp);
-  if (!hasAccess) {
-    throw new TRPCError({
-      code: "FORBIDDEN",
-      message: "Access denied: no active care-team assignment for this patient",
-    });
-  }
-}
-
 export const schedulingRbacRouter = t.router({
   appointments: t.router({
     listByPatient: protectedProcedure
       .input(z.object({ patientId: z.string() }))
       .query(async ({ ctx, input }) => {
         // Appointments are gated by view_appointments (see #896).
-        await enforcePatientAccess(ctx.user, input.patientId, "view_appointments", ctx.clientIp);
+        await enforcePatientAccess(ctx.user, input.patientId, PatientAccess.read("view_appointments"), ctx.clientIp);
         const db = getDb();
         return db.select().from(appointments)
           .where(eq(appointments.patient_id, input.patientId))
@@ -212,7 +113,7 @@ export const schedulingRbacRouter = t.router({
         //  - every other role: patientId must be supplied explicitly.
         let patientId: string;
         if (ctx.user.role === "patient") {
-          const ownRecord = ctx.user.patient_id ?? ctx.user.id;
+          const ownRecord = ownPatientRecordId(ctx.user);
           if (input.patientId !== undefined && input.patientId !== ownRecord) {
             throw new TRPCError({
               code: "FORBIDDEN",
@@ -230,7 +131,7 @@ export const schedulingRbacRouter = t.router({
           patientId = input.patientId;
         }
 
-        await enforcePatientAccess(ctx.user, patientId, undefined, ctx.clientIp);
+        await enforcePatientAccess(ctx.user, patientId, PatientAccess.manageAppointments, ctx.clientIp);
 
         const db = getDb();
         const now = new Date().toISOString();
@@ -337,7 +238,12 @@ export const schedulingRbacRouter = t.router({
           });
         }
 
-        await enforcePatientAccess(ctx.user, existing.patient_id, undefined, ctx.clientIp);
+        await enforcePatientAccess(
+          ctx.user,
+          existing.patient_id,
+          PatientAccess.manageAppointments,
+          ctx.clientIp,
+        );
 
         const now = new Date().toISOString();
         await db.update(appointments)
@@ -422,7 +328,12 @@ export const schedulingRbacRouter = t.router({
           });
         }
 
-        await enforcePatientAccess(ctx.user, existing.patient_id);
+        await enforcePatientAccess(
+          ctx.user,
+          existing.patient_id,
+          PatientAccess.manageAppointments,
+          ctx.clientIp,
+        );
 
         const now = new Date().toISOString();
 
@@ -630,8 +541,9 @@ export const schedulingRbacRouter = t.router({
         location: z.string().optional(),
       }))
       .mutation(async ({ ctx, input }) => {
-        if (ctx.user.role === "patient") {
-          throw new TRPCError({ code: "FORBIDDEN", message: "Patients cannot set provider schedules" });
+        // A provider schedule belongs to a provider: clinical roles and admins.
+        if (!isClinicalRole(ctx.user.role) && ctx.user.role !== "admin") {
+          throw new TRPCError({ code: "FORBIDDEN", message: "Only providers can set provider schedules" });
         }
         const db = getDb();
         const schedule = {

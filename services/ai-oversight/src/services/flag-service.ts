@@ -6,7 +6,7 @@
  * only moved through their lifecycle.
  */
 
-import { eq, and, or, gte, sql } from "drizzle-orm";
+import { eq, and, or, gte, inArray, sql } from "drizzle-orm";
 import { getDb } from "@carebridge/db-schema";
 import { clinicalFlags } from "@carebridge/db-schema";
 import type { ClinicalFlag, FlagStatus } from "@carebridge/shared-types";
@@ -331,6 +331,27 @@ export async function getAllOpenFlags(): Promise<ClinicalFlag[]> {
     .select()
     .from(clinicalFlags)
     .where(eq(clinicalFlags.status, "open"));
+  return rows as unknown as ClinicalFlag[];
+}
+
+/**
+ * Get open flags for a given set of patients (the inbox of a clinician who
+ * is assigned to those patients). An empty set returns no flags.
+ */
+export async function getOpenFlagsForPatients(
+  patientIds: readonly string[],
+): Promise<ClinicalFlag[]> {
+  if (patientIds.length === 0) return [];
+  const db = getDb();
+  const rows = await db
+    .select()
+    .from(clinicalFlags)
+    .where(
+      and(
+        eq(clinicalFlags.status, "open"),
+        inArray(clinicalFlags.patient_id, [...patientIds]),
+      ),
+    );
   return rows as unknown as ClinicalFlag[];
 }
 

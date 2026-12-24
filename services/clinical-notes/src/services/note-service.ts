@@ -209,6 +209,14 @@ export async function updateNote(
     throw new Error(`Note ${noteId} not found`);
   }
 
+  // Only drafts are edited in place. Once a note is signed its content
+  // changes through amendNote, which records who amended it and why.
+  if (existing.status !== "draft") {
+    throw new NoteStateError(
+      `Cannot edit note in status "${existing.status}": only draft notes can be edited; use amend for signed notes`,
+    );
+  }
+
   // Archive the current version. updateNote is the draft-edit path — the
   // archived snapshot represents the pre-edit draft state.
   await archiveVersion({
@@ -224,9 +232,15 @@ export async function updateNote(
 
   // Optimistic locking: when expectedVersion is provided, only update if the
   // row hasn't been modified since the caller last read it.
+  // The status predicate keeps the edit from landing on a note that was
+  // signed between the read above and this write.
   const whereClause = input.expectedVersion
-    ? and(eq(clinicalNotes.id, noteId), eq(clinicalNotes.version, input.expectedVersion))
-    : eq(clinicalNotes.id, noteId);
+    ? and(
+        eq(clinicalNotes.id, noteId),
+        eq(clinicalNotes.status, "draft"),
+        eq(clinicalNotes.version, input.expectedVersion),
+      )
+    : and(eq(clinicalNotes.id, noteId), eq(clinicalNotes.status, "draft"));
 
   // Update the note with new sections and incremented version
   const result = await db
@@ -238,7 +252,7 @@ export async function updateNote(
     .where(whereClause)
     .returning({ id: clinicalNotes.id });
 
-  if (result.length === 0 && input.expectedVersion) {
+  if (result.length === 0) {
     throw new NoteConflictError(
       "Note was modified by another user. Please refresh and try again.",
     );
@@ -294,6 +308,32 @@ export async function signNote(
     throw new Error(`Note ${noteId} not found`);
   }
 
+  // A note is signed once. A signed, cosigned or amended note keeps its
+  // signer; later changes go through cosign and amend.
+  if (existing.status !== "draft") {
+    throw new NoteStateError(
+      `Cannot sign note in status "${existing.status}": sign requires status "draft"`,
+    );
+  }
+
+  // Claim the draft first so two concurrent signers cannot both succeed,
+  // then archive the signed-at-time snapshot.
+  const claimed = await db
+    .update(clinicalNotes)
+    .set({
+      status: "signed",
+      signed_at: now,
+      signed_by: signedBy,
+    })
+    .where(and(eq(clinicalNotes.id, noteId), eq(clinicalNotes.status, "draft")))
+    .returning({ id: clinicalNotes.id });
+
+  if (claimed.length === 0) {
+    throw new NoteStateError(
+      'Cannot sign note: it is no longer in status "draft"',
+    );
+  }
+
   await archiveVersion({
     noteId,
     version: existing.version,
@@ -302,15 +342,6 @@ export async function signNote(
     savedAt: now,
     lifecycleEvent: "signed",
   });
-
-  await db
-    .update(clinicalNotes)
-    .set({
-      status: "signed",
-      signed_at: now,
-      signed_by: signedBy,
-    })
-    .where(eq(clinicalNotes.id, noteId));
 
   await emitClinicalEvent({
     id: crypto.randomUUID(),
