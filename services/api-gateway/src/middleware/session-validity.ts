@@ -26,6 +26,47 @@ export function sessionExpiredReason(
 }
 
 /**
+ * The moment a session ends no matter how it is used: the earlier of its
+ * `expires_at` and `created_at` plus the absolute lifetime. Open streams use
+ * this single rule to schedule their end.
+ */
+export function sessionHardDeadline(session: {
+  expires_at: string;
+  created_at: string;
+}): number {
+  return Math.min(
+    new Date(session.expires_at).getTime(),
+    new Date(session.created_at).getTime() + ABSOLUTE_SESSION_TTL_MS,
+  );
+}
+
+type SessionRow = typeof sessions.$inferSelect;
+
+/** Read-only lookup of a session that is still valid for the given user. */
+async function loadValidSession(
+  sessionId: string,
+  userId: string,
+): Promise<SessionRow | null> {
+  const db = getDb();
+  const sessionRows = await db
+    .select()
+    .from(sessions)
+    .where(eq(sessions.id, sessionId))
+    .limit(1);
+  const session = sessionRows[0];
+  if (!session || session.user_id !== userId) return null;
+  if (sessionExpiredReason(session) !== null) return null;
+
+  const userRows = await db
+    .select()
+    .from(users)
+    .where(eq(users.id, session.user_id))
+    .limit(1);
+  const user = userRows[0];
+  return user && user.is_active === true ? session : null;
+}
+
+/**
  * Read-only check that a session row still belongs to the given user, is
  * within its expiry limits and that the user is still active. Never writes
  * (in particular it does not touch `last_active_at`).
@@ -34,21 +75,17 @@ export async function isSessionStillValid(
   sessionId: string,
   userId: string,
 ): Promise<boolean> {
-  const db = getDb();
-  const sessionRows = await db
-    .select()
-    .from(sessions)
-    .where(eq(sessions.id, sessionId))
-    .limit(1);
-  const session = sessionRows[0];
-  if (!session || session.user_id !== userId) return false;
-  if (sessionExpiredReason(session) !== null) return false;
+  return (await loadValidSession(sessionId, userId)) !== null;
+}
 
-  const userRows = await db
-    .select()
-    .from(users)
-    .where(eq(users.id, session.user_id))
-    .limit(1);
-  const user = userRows[0];
-  return !!user && user.is_active === true;
+/**
+ * Hard deadline (epoch ms) of a session that is currently valid for the
+ * user, or null when it is not valid.
+ */
+export async function getSessionDeadline(
+  sessionId: string,
+  userId: string,
+): Promise<number | null> {
+  const session = await loadValidSession(sessionId, userId);
+  return session ? sessionHardDeadline(session) : null;
 }

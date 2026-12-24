@@ -13,8 +13,49 @@ const CHANNEL_PREFIX = "notifications:";
 
 type Listener = (message: string) => void;
 
+const RETRY_INITIAL_MS = 1_000;
+const RETRY_MAX_MS = 30_000;
+const QUIT_TIMEOUT_MS = 2_000;
+
 let subscriber: Redis | null = null;
 const listeners = new Map<string, Set<Listener>>();
+let retryTimer: ReturnType<typeof setTimeout> | undefined;
+let retryDelay = RETRY_INITIAL_MS;
+
+function scheduleRetry(): void {
+  if (retryTimer) return;
+  const delay = retryDelay;
+  retryDelay = Math.min(retryDelay * 2, RETRY_MAX_MS);
+  retryTimer = setTimeout(() => {
+    retryTimer = undefined;
+    if (listeners.size === 0) {
+      retryDelay = RETRY_INITIAL_MS;
+      return;
+    }
+    ensureSubscriber();
+  }, delay);
+}
+
+function subscribeTo(sub: Redis): void {
+  sub.psubscribe(`${CHANNEL_PREFIX}*`).then(
+    () => {
+      if (subscriber === sub) retryDelay = RETRY_INITIAL_MS;
+    },
+    (err: Error) => {
+      console.error(`[sse] Failed to subscribe to notifications: ${err.message}`);
+      if (subscriber !== sub) return;
+      // Drop this subscriber so the next stream creates a fresh one, and keep
+      // trying for the streams that are already open.
+      subscriber = null;
+      try {
+        sub.disconnect();
+      } catch {
+        // Already closed.
+      }
+      if (listeners.size > 0) scheduleRetry();
+    },
+  );
+}
 
 function ensureSubscriber(): void {
   if (subscriber) return;
@@ -39,9 +80,7 @@ function ensureSubscriber(): void {
     }
   });
 
-  sub.psubscribe(`${CHANNEL_PREFIX}*`).catch((err: Error) => {
-    console.error(`[sse] Failed to subscribe to notifications: ${err.message}`);
-  });
+  subscribeTo(sub);
 }
 
 /**
@@ -79,15 +118,32 @@ export function listenerCount(userId: string): number {
   return listeners.get(userId)?.size ?? 0;
 }
 
-/** Close the shared subscriber and drop all listeners. */
+/**
+ * Close the shared subscriber and drop all listeners. A subscriber that does
+ * not answer `quit` within a short time is disconnected instead.
+ */
 export async function closeNotificationHub(): Promise<void> {
   const sub = subscriber;
   subscriber = null;
   listeners.clear();
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = undefined;
+  retryDelay = RETRY_INITIAL_MS;
   if (!sub) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await sub.quit();
-  } catch {
-    sub.disconnect();
+    await Promise.race([
+      sub.quit().catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, QUIT_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    try {
+      sub.disconnect();
+    } catch {
+      // Already closed.
+    }
   }
 }

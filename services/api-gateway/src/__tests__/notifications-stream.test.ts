@@ -6,11 +6,18 @@ import { EventEmitter } from "node:events";
 // ---------------------------------------------------------------------------
 
 const redisInstances = vi.hoisted(() => [] as unknown[]);
+const subscribeControl = vi.hoisted(() => ({ failNext: false }));
 
 vi.mock("ioredis", async () => {
   const { EventEmitter } = await import("node:events");
   class FakeRedis extends EventEmitter {
-    psubscribe = vi.fn(async () => 1);
+    psubscribe = vi.fn(async () => {
+      if (subscribeControl.failNext) {
+        subscribeControl.failNext = false;
+        throw new Error("subscribe refused");
+      }
+      return 1;
+    });
     quit = vi.fn(async () => "OK");
     disconnect = vi.fn();
     constructor() {
@@ -29,35 +36,51 @@ let sessionRows: Array<Record<string, unknown>> = [];
 let userRows: Array<Record<string, unknown>> = [];
 const mockUpdate = vi.fn();
 
-function selectChain(kind: () => Array<Record<string, unknown>>) {
+const usersTable = vi.hoisted(() => ({ id: "users.id", __name: "users" }));
+const sessionsTable = vi.hoisted(() => ({ id: "sessions.id", __name: "sessions" }));
+
+function selectChain() {
+  let table: { __name: string } | undefined;
+  let predicate: { col: string; val: unknown } | undefined;
   const chain: Record<string, unknown> = {};
-  chain.from = vi.fn(() => chain);
-  chain.where = vi.fn(() => chain);
-  chain.limit = vi.fn(() => Promise.resolve(kind()));
+  chain.from = vi.fn((t: { __name: string }) => {
+    table = t;
+    return chain;
+  });
+  chain.where = vi.fn((p: { col: string; val: unknown }) => {
+    predicate = p;
+    return chain;
+  });
+  chain.limit = vi.fn(() => {
+    const rows = table?.__name === "sessions" ? sessionRows : userRows;
+    const field = predicate?.col.split(".")[1];
+    return Promise.resolve(
+      rows.filter((r) => !predicate || r[field as string] === predicate.val),
+    );
+  });
   return chain;
 }
 
-let selectCall = 0;
 const mockDb = {
-  select: vi.fn(() => {
-    const idx = selectCall++;
-    return selectChain(() => (idx % 2 === 0 ? sessionRows : userRows));
-  }),
+  select: vi.fn(() => selectChain()),
   update: mockUpdate,
   delete: vi.fn(),
 };
 
 vi.mock("@carebridge/db-schema", () => ({
   getDb: () => mockDb,
-  users: { id: "users.id" },
-  sessions: { id: "sessions.id" },
+  users: usersTable,
+  sessions: sessionsTable,
 }));
 
 vi.mock("drizzle-orm", () => ({
   eq: (col: unknown, val: unknown) => ({ col, val }),
 }));
 
-import { registerNotificationSSE } from "../routes/notifications-sse.js";
+import {
+  registerNotificationSSE,
+  SESSION_CHECK_TIMEOUT_MS,
+} from "../routes/notifications-sse.js";
 import {
   listenerCount,
   closeNotificationHub,
@@ -71,21 +94,24 @@ type Handler = (req: unknown, reply: unknown) => Promise<unknown>;
 
 function makeServer() {
   let handler!: Handler;
-  let onClose: (() => Promise<void>) | undefined;
+  let preClose: (() => Promise<void>) | undefined;
   const server = {
     get: vi.fn((_path: string, h: Handler) => {
       handler = h;
     }),
     addHook: vi.fn((name: string, fn: () => Promise<void>) => {
-      if (name === "onClose") onClose = fn;
+      if (name === "preClose") preClose = fn;
     }),
   };
   registerNotificationSSE(server as never);
-  return { handler, close: () => onClose!() };
+  return { handler, close: () => preClose!() };
 }
 
 function makeStream(userId: string, sessionId = "sess-1") {
-  const rawReq = new EventEmitter();
+  const rawReq = Object.assign(new EventEmitter(), {
+    destroyed: false,
+    socket: { setKeepAlive: vi.fn() },
+  });
   const raw = Object.assign(new EventEmitter(), {
     writableEnded: false,
     destroyed: false,
@@ -109,6 +135,7 @@ const written = (raw: { write: ReturnType<typeof vi.fn> }) =>
   raw.write.mock.calls.map((c) => String(c[0])).join("");
 
 const HOUR = 3_600_000;
+const HEARTBEAT = 30_000;
 
 function validRows() {
   sessionRows = [
@@ -133,9 +160,10 @@ describe("notification stream", () => {
   beforeEach(async () => {
     vi.useFakeTimers();
     redisInstances.length = 0;
-    selectCall = 0;
     mockUpdate.mockClear();
-    mockDb.select.mockClear();
+    mockDb.select.mockReset();
+    mockDb.select.mockImplementation(() => selectChain());
+    subscribeControl.failNext = false;
     validRows();
     await closeNotificationHub();
     redisInstances.length = 0;
@@ -289,6 +317,265 @@ describe("notification stream", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("ends the stream after two failed re-checks in a row", async () => {
+    const { handler } = makeServer();
+    const s = makeStream("u1");
+    await handler(s.request, s.reply);
+    mockDb.select.mockImplementation(() => {
+      throw new Error("db down");
+    });
+    await vi.advanceTimersByTimeAsync(HEARTBEAT);
+    expect(s.raw.end).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(HEARTBEAT);
+    expect(written(s.raw)).toContain("event: session-ended\ndata: \n\n");
+    expect(s.raw.end).toHaveBeenCalledTimes(1);
+    expect(listenerCount("u1")).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps the stream when a failed re-check is followed by a good one", async () => {
+    const { handler } = makeServer();
+    const s = makeStream("u1");
+    await handler(s.request, s.reply);
+    const original = mockDb.select.getMockImplementation()!;
+    mockDb.select.mockImplementationOnce(() => {
+      throw new Error("db blip");
+    });
+    await vi.advanceTimersByTimeAsync(HEARTBEAT);
+    mockDb.select.mockImplementation(original);
+    await vi.advanceTimersByTimeAsync(HEARTBEAT);
+    mockDb.select.mockImplementationOnce(() => {
+      throw new Error("db blip");
+    });
+    await vi.advanceTimersByTimeAsync(HEARTBEAT);
+    expect(s.raw.end).not.toHaveBeenCalled();
+    expect(listenerCount("u1")).toBe(1);
+  });
+
+  it("ends the stream when re-checks never settle, without blocking later heartbeats", async () => {
+    const { handler } = makeServer();
+    const s = makeStream("u1");
+    await handler(s.request, s.reply);
+    mockDb.select.mockImplementation(() => {
+      const chain: Record<string, unknown> = {};
+      chain.from = () => chain;
+      chain.where = () => chain;
+      chain.limit = () => new Promise(() => undefined);
+      return chain as never;
+    });
+    await vi.advanceTimersByTimeAsync(HEARTBEAT + SESSION_CHECK_TIMEOUT_MS);
+    expect(s.raw.end).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(HEARTBEAT);
+    expect(mockDb.select).toHaveBeenCalledTimes(3); // connect + two re-checks
+    await vi.advanceTimersByTimeAsync(SESSION_CHECK_TIMEOUT_MS);
+    expect(written(s.raw)).toContain("event: session-ended");
+    expect(listenerCount("u1")).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("ends the stream at the session's hard deadline even when re-checks succeed", async () => {
+    const { handler } = makeServer();
+    sessionRows[0]!.expires_at = new Date(Date.now() + 45_000).toISOString();
+    const s = makeStream("u1");
+    await handler(s.request, s.reply);
+    // Every re-check keeps seeing a valid row.
+    const realNow = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => realNow);
+    await vi.advanceTimersByTimeAsync(HEARTBEAT);
+    expect(s.raw.end).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(HEARTBEAT);
+    expect(written(s.raw)).toContain("event: session-ended");
+    expect(listenerCount("u1")).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.restoreAllMocks();
+  });
+
+  it("ends the stream at the absolute lifetime when it comes before expiry", async () => {
+    const { handler } = makeServer();
+    sessionRows[0]!.created_at = new Date(Date.now() - 12 * HOUR + 20_000).toISOString();
+    sessionRows[0]!.expires_at = new Date(Date.now() + 24 * HOUR).toISOString();
+    const s = makeStream("u1");
+    await handler(s.request, s.reply);
+    const realNow = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => realNow);
+    await vi.advanceTimersByTimeAsync(21_000);
+    expect(written(s.raw)).toContain("event: session-ended");
+    vi.restoreAllMocks();
+  });
+
+  it("ends the stream when the session id is replaced in the store", async () => {
+    const { handler } = makeServer();
+    const s = makeStream("u1");
+    await handler(s.request, s.reply);
+    sessionRows[0]!.id = "sess-2";
+    await vi.advanceTimersByTimeAsync(HEARTBEAT);
+    expect(written(s.raw)).toContain("event: session-ended");
+    expect(listenerCount("u1")).toBe(0);
+  });
+
+  it("answers 401 and opens nothing when the session cannot be read at connect", async () => {
+    const { handler } = makeServer();
+    mockDb.select.mockImplementationOnce(() => {
+      throw new Error("db down");
+    });
+    const s = makeStream("u1");
+    await handler(s.request, s.reply);
+    expect(s.reply.code).toHaveBeenCalledWith(401);
+    expect(s.raw.writeHead).not.toHaveBeenCalled();
+    expect(redisInstances).toHaveLength(0);
+    expect(listenerCount("u1")).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(s.rawReq.listenerCount("close")).toBe(0);
+  });
+
+  it("answers 401 when the session does not belong to the user", async () => {
+    const { handler } = makeServer();
+    const s = makeStream("u2");
+    await handler(s.request, s.reply);
+    expect(s.reply.code).toHaveBeenCalledWith(401);
+    expect(s.raw.writeHead).not.toHaveBeenCalled();
+  });
+
+  it("leaves nothing behind when the request ended before setup finished", async () => {
+    const { handler } = makeServer();
+    const s = makeStream("u1");
+    const pending = handler(s.request, s.reply);
+    s.rawReq.destroyed = true;
+    s.rawReq.emit("close");
+    await pending;
+    expect(listenerCount("u1")).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(s.rawReq.listenerCount("close")).toBe(0);
+    expect(s.raw.writeHead).not.toHaveBeenCalled();
+  });
+
+  it("cleans up when the response is already destroyed after setup", async () => {
+    const { handler } = makeServer();
+    const s = makeStream("u1");
+    s.raw.destroyed = true;
+    await handler(s.request, s.reply);
+    expect(listenerCount("u1")).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(s.rawReq.listenerCount("close")).toBe(0);
+  });
+
+  it("cleans up when a write fails", async () => {
+    const { handler } = makeServer();
+    const s = makeStream("u1");
+    await handler(s.request, s.reply);
+    s.raw.write.mockImplementation(() => {
+      throw new Error("write after end");
+    });
+    publish("u1", "x");
+    expect(listenerCount("u1")).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(s.rawReq.listenerCount("close")).toBe(0);
+  });
+
+  it("enables socket keep-alive probes", async () => {
+    const { handler } = makeServer();
+    const s = makeStream("u1");
+    await handler(s.request, s.reply);
+    expect(s.rawReq.socket.setKeepAlive).toHaveBeenCalledWith(true, 30_000);
+  });
+
+  it("works when the request has no socket", async () => {
+    const { handler } = makeServer();
+    const s = makeStream("u1");
+    (s.rawReq as { socket?: unknown }).socket = undefined;
+    await handler(s.request, s.reply);
+    expect(listenerCount("u1")).toBe(1);
+  });
+
+  it("recovers from a failed first subscription", async () => {
+    const { handler } = makeServer();
+    subscribeControl.failNext = true;
+    const a = makeStream("u1");
+    await handler(a.request, a.reply);
+    await vi.advanceTimersByTimeAsync(0);
+    const failed = redisInstances[0] as { disconnect: ReturnType<typeof vi.fn> };
+    expect(failed.disconnect).toHaveBeenCalled();
+
+    // The next stream gets a fresh subscriber and receives messages.
+    const b = makeStream("u1");
+    await handler(b.request, b.reply);
+    expect(redisInstances).toHaveLength(2);
+    publish("u1", '{"n":2}');
+    expect(written(b.raw)).toContain('data: {"n":2}');
+  });
+
+  it("retries the subscription with backoff while streams are open", async () => {
+    const { handler } = makeServer();
+    subscribeControl.failNext = true;
+    const a = makeStream("u1");
+    await handler(a.request, a.reply);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(redisInstances).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(redisInstances).toHaveLength(2);
+    publish("u1", "again");
+    expect(written(a.raw)).toContain("data: again");
+  });
+
+  it("stops retrying once no listeners remain", async () => {
+    const { handler } = makeServer();
+    subscribeControl.failNext = true;
+    const a = makeStream("u1");
+    await handler(a.request, a.reply);
+    await vi.advanceTimersByTimeAsync(0);
+    a.rawReq.emit("close");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(redisInstances).toHaveLength(1);
+  });
+
+  it("closes the subscriber even when quit never resolves", async () => {
+    const { handler, close } = makeServer();
+    const s = makeStream("u1");
+    await handler(s.request, s.reply);
+    const sub = redisInstances[0] as {
+      quit: ReturnType<typeof vi.fn>;
+      disconnect: ReturnType<typeof vi.fn>;
+    };
+    sub.quit.mockImplementation(() => new Promise(() => undefined));
+    const closing = close();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await closing;
+    expect(sub.disconnect).toHaveBeenCalled();
+  });
+
+  it("exempts sessionless requests only when the dev-auth flag is on", async () => {
+    const run = async (flag: string | undefined) => {
+      vi.resetModules();
+      if (flag === undefined) delete process.env.CAREBRIDGE_DEV_AUTH;
+      else process.env.CAREBRIDGE_DEV_AUTH = flag;
+      process.env.NODE_ENV = "test";
+      const mod = await import("../routes/notifications-sse.js");
+      const hub = await import("../notifications/stream-hub.js");
+      let handler!: Handler;
+      mod.registerNotificationSSE({
+        get: (_p: string, h: Handler) => {
+          handler = h;
+        },
+        addHook: vi.fn(),
+      } as never);
+      const s = makeStream("u1");
+      (s.request as { sessionId?: string }).sessionId = undefined;
+      await handler(s.request, s.reply);
+      const opened = s.raw.writeHead.mock.calls.length > 0;
+      if (opened) await vi.advanceTimersByTimeAsync(3 * HEARTBEAT);
+      const stillOpen = opened && !s.raw.end.mock.calls.length;
+      await hub.closeNotificationHub();
+      s.rawReq.emit("close");
+      return { opened, stillOpen };
+    };
+    try {
+      expect(await run("true")).toEqual({ opened: true, stillOpen: true });
+      expect(await run(undefined)).toEqual({ opened: false, stillOpen: false });
+    } finally {
+      delete process.env.CAREBRIDGE_DEV_AUTH;
+    }
+  });
+
   it("rejects unauthenticated requests", async () => {
     const { handler } = makeServer();
     const s = makeStream("u1");
@@ -296,5 +583,44 @@ describe("notification stream", () => {
     await handler(s.request, s.reply);
     expect(s.reply.code).toHaveBeenCalledWith(401);
     expect(redisInstances).toHaveLength(0);
+  });
+});
+
+describe("notification stream shutdown on a real server", () => {
+  it("server.close resolves with a stream open and closes the subscriber", async () => {
+    vi.useRealTimers();
+    redisInstances.length = 0;
+    await closeNotificationHub();
+    redisInstances.length = 0;
+    validRows();
+    const { default: Fastify } = await import("fastify");
+    const { request: httpRequest } = await import("node:http");
+    const app = Fastify();
+    app.decorateRequest("user", null as never);
+    app.decorateRequest("sessionId", null as never);
+    app.addHook("onRequest", async (req) => {
+      (req as unknown as { user: unknown }).user = { id: "u1" };
+      (req as unknown as { sessionId: string }).sessionId = "sess-1";
+    });
+    registerNotificationSSE(app);
+    await app.listen({ port: 0, host: "127.0.0.1" });
+    const port = (app.server.address() as { port: number }).port;
+
+    const opened = new Promise<void>((resolve, reject) => {
+      const req = httpRequest({ host: "127.0.0.1", port, path: "/notifications/stream" }, (res) => {
+        res.once("data", () => resolve());
+        res.on("error", () => undefined);
+      });
+      req.on("error", () => undefined);
+      req.on("error", reject);
+      req.end();
+    });
+    await opened;
+    expect(listenerCount("u1")).toBe(1);
+    const sub = redisInstances[0] as { quit: ReturnType<typeof vi.fn> };
+
+    await app.close();
+    expect(sub.quit).toHaveBeenCalledTimes(1);
+    expect(listenerCount("u1")).toBe(0);
   });
 });
