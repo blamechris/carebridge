@@ -40,6 +40,10 @@ const state = vi.hoisted(() => ({
   relationship: null as { id: string; access_scopes: string[] | null } | null,
   /** Status of the resource row every lookup resolves to. */
   resourceStatus: "draft",
+  /** Whether a lookup in the patients table finds a row. */
+  patientExists: true,
+  /** The last `where` argument seen per table, for predicate assertions. */
+  whereByTable: {} as Record<string, unknown>,
 }));
 
 vi.mock("@carebridge/db-schema", () => {
@@ -67,6 +71,7 @@ vi.mock("@carebridge/db-schema", () => {
     if (tableName === "familyRelationships") {
       return state.relationship ? [state.relationship] : [];
     }
+    if (tableName === "patients" && !state.patientExists) return [];
     return [{ ...resourceRow, status: state.resourceStatus }];
   }
 
@@ -74,10 +79,13 @@ vi.mock("@carebridge/db-schema", () => {
     let name = tableName;
     const c: Record<string, unknown> = {};
     const self = () => c;
+    c.where = (predicate: unknown) => {
+      if (name) state.whereByTable[name] = predicate;
+      return c;
+    };
     for (const m of [
       "innerJoin",
       "leftJoin",
-      "where",
       "orderBy",
       "limit",
       "offset",
@@ -152,7 +160,12 @@ vi.mock("drizzle-orm", () => {
 });
 
 vi.mock("../middleware/rbac.js", () => ({
-  assertCareTeamAccess: vi.fn(async () => state.onCareTeam),
+  // The lookup answers yes only for PATIENT, so a procedure that passed
+  // any other id to the rule would be refused.
+  assertCareTeamAccess: vi.fn(
+    async (_userId: string, patientId: string) =>
+      state.onCareTeam && patientId === "aaaa1111-1111-4111-8111-111111111111",
+  ),
   assertPermission: vi.fn(),
   invalidateCareTeamCacheEntry: vi.fn(),
 }));
@@ -362,6 +375,7 @@ const ACTORS = {
   patientOtherWithGrant: { role: "patient", patientId: OTHER_PATIENT, onCareTeam: true },
   caregiverAllScopes: { role: "family_caregiver", onCareTeam: false, scopes: ["view_and_message"] },
   caregiverDefaultScopes: { role: "family_caregiver", onCareTeam: false, scopes: null },
+  caregiverLabsOnly: { role: "family_caregiver", onCareTeam: false, scopes: ["view_labs"] },
   caregiverUnlinked: { role: "family_caregiver", onCareTeam: false },
   caregiverUnlinkedWithGrant: { role: "family_caregiver", onCareTeam: true },
   // A role the rule does not know, for which every lookup would answer yes.
@@ -417,7 +431,7 @@ const ALL_CLINICIANS: ActorName[] = [
 const ADMITTED = {
   // Reads of one part of the chart, by the caregiver scope that covers it.
   "read:view_summary": ["admin", ...TEAM, "patientSelf", "caregiverAllScopes", "caregiverDefaultScopes"],
-  "read:view_labs": ["admin", ...TEAM, "patientSelf", "caregiverAllScopes"],
+  "read:view_labs": ["admin", ...TEAM, "patientSelf", "caregiverAllScopes", "caregiverLabsOnly"],
   "read:view_medications": ["admin", ...TEAM, "patientSelf", "caregiverAllScopes"],
   "read:view_notes": ["admin", ...TEAM, "patientSelf", "caregiverAllScopes"],
   "read:view_appointments": ["admin", ...TEAM, "patientSelf", "caregiverAllScopes"],
@@ -454,6 +468,7 @@ const MATRIX: Record<string, { rule: Rule; input: unknown; settlesWith?: string 
   // patients
   "patients.create": { rule: "clinicalRole", input: { name: "New Patient" } },
   "patients.update": { rule: "clinicalWrite", input: { id: PATIENT, name: "Renamed" } },
+  "patients.listRecent": { rule: "adminOnly", input: {} },
   "patients.getById": { rule: "read:view_summary", input: { id: PATIENT } },
   "patients.getSummary": { rule: "read:view_summary", input: { id: PATIENT } },
   "patients.diagnoses.getByPatient": { rule: "read:view_summary", input: byPatientId },
@@ -575,6 +590,7 @@ const MATRIX: Record<string, { rule: Rule; input: unknown; settlesWith?: string 
   // epicSync
   "epicSync.triggerSync": { rule: "adminOnly", input: { mode: "full", patient_id: PATIENT } },
   "epicSync.getSyncStatus": { rule: "careTeamRead", input: byPatient_id },
+  "epicSync.listSyncErrors": { rule: "adminOnly", input: {} },
 
   // emergencyAccess
   "emergencyAccess.request": {
@@ -582,22 +598,25 @@ const MATRIX: Record<string, { rule: Rule; input: unknown; settlesWith?: string 
     input: { patientId: PATIENT, justification: "unresponsive patient in the ED" },
   },
   "emergencyAccess.check": { rule: "anyone", input: byPatientId },
+  "emergencyAccess.listAll": { rule: "adminOnly", input: {} },
+
+  // scheduling: a provider's own weekly schedule
+  "scheduling.schedule.setProviderSchedule": {
+    rule: "clinicalRole",
+    input: { dayOfWeek: 1, startTime: "09:00", endTime: "17:00" },
+  },
 };
 
-/** Procedures on these routers that take no patient and no patient-owned resource. */
+/** Procedures on these routers that take no patient as input. */
 const NOT_PATIENT_SCOPED = new Set([
-  "patients.getMyPatients",
-  "patients.list",
-  "patients.listRecent",
+  "patients.getMyPatients", // the caller's own patients
+  "patients.list", // the caller's own patients; covered below
   "notes.templates.list",
   "notes.templates.get",
-  "aiOversight.flags.getAllOpen", // scoped to the caller's patients; covered below
-  "scheduling.appointments.listByProvider",
+  "aiOversight.flags.getAllOpen", // the caller's own patients; covered below
+  "scheduling.appointments.listByProvider", // the caller's own schedule
   "scheduling.schedule.availability",
-  "scheduling.schedule.setProviderSchedule",
-  "epicSync.listSyncErrors",
-  "emergencyAccess.revoke",
-  "emergencyAccess.listAll",
+  "emergencyAccess.revoke", // admin permission; covered by the rbac tests
 ]);
 
 // ---------------------------------------------------------------------------
@@ -629,7 +648,7 @@ async function outcome(
     return "admitted";
   } catch (err) {
     const code = (err as { code?: string }).code;
-    if (code === "FORBIDDEN" || code === "UNAUTHORIZED") return "refused";
+    if (code === "FORBIDDEN") return "refused";
     if (settlesWith !== undefined && code === settlesWith) return "admitted";
     return `error: ${code ?? ""} ${(err as Error).message}`;
   }
@@ -643,6 +662,7 @@ describe("patient access: role by procedure", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     state.resourceStatus = "draft";
+    state.patientExists = true;
   });
 
   for (const [path, { rule, input, settlesWith }] of Object.entries(MATRIX)) {
@@ -815,9 +835,17 @@ describe("aiOversight.flags.getAllOpen returns the caller's inbox", () => {
   });
 
   for (const actor of ["physicianOffTeam", "nurseOnTeam", "specialistOnTeam"] as ActorName[]) {
-    it(`gives ${actor} the open flags of their assigned patients only`, async () => {
+    it(`asks for ${actor}'s active assignments and returns flags for those patients`, async () => {
       // The assignment lookup resolves to one row, for PATIENT.
+      state.whereByTable = {};
       await call("aiOversight.flags.getAllOpen", actor, undefined);
+      expect(state.whereByTable.careTeamAssignments).toEqual({
+        op: "and",
+        args: [
+          { op: "eq", args: ["careTeamAssignments.user_id", `user-${actor}`] },
+          { op: "isNull", args: ["careTeamAssignments.removed_at"] },
+        ],
+      });
       expect(vi.mocked(flagService.getOpenFlagsForPatients)).toHaveBeenCalledWith([PATIENT]);
       expect(vi.mocked(flagService.getAllOpenFlags)).not.toHaveBeenCalled();
     });
@@ -827,6 +855,7 @@ describe("aiOversight.flags.getAllOpen returns the caller's inbox", () => {
     "patientSelf",
     "caregiverAllScopes",
     "caregiverUnlinkedWithGrant",
+    "unknownRole",
   ] as ActorName[]) {
     it(`refuses ${actor}`, async () => {
       await expect(
@@ -834,6 +863,93 @@ describe("aiOversight.flags.getAllOpen returns the caller's inbox", () => {
       ).rejects.toMatchObject({ code: "FORBIDDEN" });
       expect(vi.mocked(flagService.getAllOpenFlags)).not.toHaveBeenCalled();
       expect(vi.mocked(flagService.getOpenFlagsForPatients)).not.toHaveBeenCalled();
+    });
+  }
+});
+
+describe("caregiver relationship lookup", () => {
+  it("matches the caller, the requested patient and an active relationship", async () => {
+    state.whereByTable = {};
+    expect(await outcome("patients.getById", "caregiverAllScopes", { id: PATIENT })).toBe(
+      "admitted",
+    );
+    expect(state.whereByTable.familyRelationships).toEqual({
+      op: "and",
+      args: [
+        { op: "eq", args: ["familyRelationships.caregiver_id", "user-caregiverAllScopes"] },
+        { op: "eq", args: ["users.patient_id", PATIENT] },
+        { op: "eq", args: ["familyRelationships.status", "active"] },
+      ],
+    });
+  });
+});
+
+describe("patients.list for a caregiver", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    state.resourceStatus = "draft";
+    state.patientExists = true;
+  });
+
+  async function listAs(actor: ActorName): Promise<unknown[]> {
+    const a: Actor = ACTORS[actor];
+    state.onCareTeam = a.onCareTeam;
+    state.relationship =
+      a.scopes !== undefined ? { id: "rel-1", access_scopes: a.scopes } : null;
+    return (await call("patients.list", actor, undefined)) as unknown[];
+  }
+
+  it("includes a patient whose relationship has the default scopes", async () => {
+    expect(await listAs("caregiverDefaultScopes")).toHaveLength(1);
+  });
+
+  it("includes a patient whose relationship has every scope", async () => {
+    expect(await listAs("caregiverAllScopes")).toHaveLength(1);
+  });
+
+  it("leaves out a patient whose relationship does not include view_summary", async () => {
+    expect(await listAs("caregiverLabsOnly")).toEqual([]);
+  });
+
+  it("is empty with no relationship", async () => {
+    expect(await listAs("caregiverUnlinked")).toEqual([]);
+  });
+
+  it("is empty for a role the rule does not know", async () => {
+    expect(await listAs("unknownRole")).toEqual([]);
+  });
+});
+
+describe("emergencyAccess", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    state.resourceStatus = "draft";
+    state.patientExists = true;
+    state.relationship = null;
+    state.onCareTeam = false;
+  });
+
+  it("request answers NOT_FOUND when the patient record does not exist", async () => {
+    state.patientExists = false;
+    await expect(
+      call("emergencyAccess.request", "physicianOffTeam", {
+        patientId: PATIENT,
+        justification: "unresponsive patient in the ED",
+      }),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+  });
+
+  it("check reports an active grant to a clinical role", async () => {
+    expect(
+      await call("emergencyAccess.check", "nurseOffTeam", { patientId: PATIENT }),
+    ).toMatchObject({ hasAccess: true });
+  });
+
+  for (const actor of ["patientOther", "caregiverUnlinked", "admin", "unknownRole"] as ActorName[]) {
+    it(`check reports no grant to ${actor}`, async () => {
+      expect(
+        await call("emergencyAccess.check", actor, { patientId: PATIENT }),
+      ).toEqual({ hasAccess: false, expiresAt: null });
     });
   }
 });

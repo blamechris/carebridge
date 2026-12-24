@@ -490,6 +490,7 @@ describe("updateNote", () => {
       updateNote(NOTE_ID, { sections: updatedSections }),
     ).rejects.toBeInstanceOf(NoteConflictError);
 
+    expect(db.insert).not.toHaveBeenCalled();
     expect(emitClinicalEvent).not.toHaveBeenCalled();
   });
 });
