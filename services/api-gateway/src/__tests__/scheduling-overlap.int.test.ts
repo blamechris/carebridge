@@ -57,7 +57,7 @@ describe.skipIf(!testDatabaseUrl)("scheduling overlap with persisted appointment
       await tx.insert(providerSchedules).values({
         id: randomUUID(),
         provider_id: providerId,
-        day_of_week: new Date(date).getDay(),
+        day_of_week: new Date(`${date}T00:00:00.000Z`).getUTCDay(),
         start_time: "10:00",
         end_time: "11:30",
         slot_duration_minutes: 30,

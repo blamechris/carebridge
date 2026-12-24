@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { User } from "@carebridge/shared-types";
 
 /**
@@ -572,5 +572,57 @@ describe("schedulingRbacRouter.appointments.listByPatient — access alignment",
         patientId: PATIENT_RECORD_ID,
       }),
     ).rejects.toMatchObject({ code: "FORBIDDEN" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// schedule.availability — the weekday of the requested calendar date must not
+// depend on the server's time zone. Slots are built on that UTC day, so the
+// template lookup has to use the same UTC weekday.
+// ---------------------------------------------------------------------------
+
+describe("schedulingRbacRouter.schedule.availability — weekday lookup", () => {
+  const originalTz = process.env.TZ;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.state.queue = [];
+    mocks.state.default = [];
+  });
+
+  afterEach(() => {
+    if (originalTz === undefined) delete process.env.TZ;
+    else process.env.TZ = originalTz;
+  });
+
+  it("uses the UTC weekday of the date on a server west of UTC", async () => {
+    // 2026-12-23 is a Wednesday (day 3). Local getDay() in Los Angeles reads
+    // it as Tuesday, the bug this guards.
+    process.env.TZ = "America/Los_Angeles";
+    mocks.state.queue = [
+      [{ start_time: "10:00", end_time: "11:00", slot_duration_minutes: 30 }],
+    ];
+
+    const physician = makeUser("physician", PROVIDER_ID);
+    const result = await callerFor(physician).schedule.availability({
+      providerId: PROVIDER_ID,
+      date: "2026-12-23",
+    });
+
+    const templateChain = mocks.mockDb.select.mock.results[0]?.value as {
+      where: { mock: { calls: unknown[][] } };
+    };
+    const condition = templateChain.where.mock.calls[0]?.[0] as {
+      args: Array<{ col: unknown; val: unknown }>;
+    };
+    expect(condition.args).toContainEqual({
+      op: "eq",
+      col: "provider_schedules.day_of_week",
+      val: 3,
+    });
+    expect(result.slots.map((slot) => slot.start)).toEqual([
+      "2026-12-23T10:00:00.000Z",
+      "2026-12-23T10:30:00.000Z",
+    ]);
   });
 });

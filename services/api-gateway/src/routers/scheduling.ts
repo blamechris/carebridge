@@ -553,7 +553,11 @@ export const schedulingRbacRouter = t.router({
       .input(z.object({ providerId: z.string(), date: z.string() }))
       .query(async ({ input }) => {
         const db = getDb();
-        const dayOfWeek = new Date(input.date).getDay();
+        // `date` is a YYYY-MM-DD calendar date and slots are built on that
+        // UTC day below, so take its weekday in UTC too. getDay() would use
+        // the server's local zone and pick the previous day's template on a
+        // server west of UTC.
+        const dayOfWeek = new Date(`${input.date}T00:00:00.000Z`).getUTCDay();
 
         const [template] = await db.select().from(providerSchedules)
           .where(
