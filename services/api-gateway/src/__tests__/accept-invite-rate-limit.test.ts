@@ -8,6 +8,7 @@ import {
   ACCEPT_INVITE_WINDOW_SECONDS,
   ACCEPT_INVITE_KEY_PREFIX,
 } from "../middleware/accept-invite-rate-limit.js";
+import { routedFields } from "./helpers/routed-request.js";
 
 type MockRedis = {
   incr: ReturnType<typeof vi.fn>;
@@ -32,7 +33,7 @@ function createMockRedis(): MockRedis {
 }
 
 function makeReq(url: string, ip = "1.2.3.4") {
-  return { url, ip } as unknown as Parameters<
+  return { ...routedFields(url), url, ip } as unknown as Parameters<
     ReturnType<typeof makeAcceptInviteRateLimitHook>
   >[0];
 }

@@ -192,13 +192,14 @@ vi.mock("@carebridge/redis-config", () => ({
   getRedisConnection: () => ({ host: "localhost", port: 6379 }),
 }));
 
-vi.mock("ioredis", () => ({
-  default: class MockRedis {
-    async set() { return "OK"; }
-    async get() { return null; }
-    async del() { return 1; }
-  },
-}));
+const redisStore = vi.hoisted(
+  () => new Map<string, { value: string; expiresAt: number }>(),
+);
+
+vi.mock("ioredis", async () => {
+  const { createMockRedisClass } = await import("./helpers/mock-redis.js");
+  return { default: createMockRedisClass(redisStore) };
+});
 
 vi.mock("../jwt.js", () => ({
   signJWT: async () => "signed.jwt.token",
@@ -266,6 +267,7 @@ describe("auth.changePassword", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     resetStores();
+    redisStore.clear();
   });
 
   it("changes the password when the current password is correct", async () => {
@@ -308,6 +310,35 @@ describe("auth.changePassword", () => {
         newPassword: "newSecurePass1",
       }),
     ).rejects.toThrow("Current password is incorrect");
+  });
+
+  it("limits current-password checks to 5 per account and clears the count on success", async () => {
+    usersStore.push(makeUser("user-1"));
+    const caller = authRouter.createCaller(makeCtx("user-1", "current-session"));
+    const wrong = () =>
+      caller.changePassword({
+        currentPassword: "wrongPassword",
+        newPassword: "newSecurePass1",
+      });
+
+    for (let i = 0; i < 5; i++) {
+      await expect(wrong()).rejects.toThrow("Current password is incorrect");
+    }
+    await expect(wrong()).rejects.toMatchObject({
+      code: "TOO_MANY_REQUESTS",
+      message: expect.stringMatching(/^Too many attempts\. Try again in \d+ minutes?\.$/),
+    });
+    expect(redisStore.get("pwd:rate:user-1")).toBeDefined();
+
+    redisStore.clear();
+    for (let i = 0; i < 2; i++) {
+      await expect(wrong()).rejects.toThrow("Current password is incorrect");
+    }
+    await caller.changePassword({
+      currentPassword: "password123",
+      newPassword: "newSecurePass1",
+    });
+    expect(redisStore.has("pwd:rate:user-1")).toBe(false);
   });
 
   it("rejects when new password matches current password", async () => {

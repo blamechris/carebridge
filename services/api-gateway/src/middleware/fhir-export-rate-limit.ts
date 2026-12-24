@@ -89,7 +89,7 @@ export function makeFhirExportRateLimitHook(
     reply: FastifyReply,
   ): Promise<FastifyReply | void> {
     // Only apply to the exportPatient procedure.
-    if (!requestTargetsProcedure(req.url, [EXPORT_PROCEDURE])) return;
+    if (!requestTargetsProcedure(req, [EXPORT_PROCEDURE])) return;
 
     // Must have an authenticated user — this hook runs as preHandler after
     // authMiddleware, so req.user should be populated. Guard defensively.

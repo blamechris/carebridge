@@ -3,7 +3,7 @@
  * Prevents brute-force attacks on TOTP codes and recovery codes.
  *
  * - Max 5 code-entry attempts per 15-minute window, per user account
- * - Attempts are counted atomically (INCR + EXPIRE on the first increment)
+ * - Attempts are counted atomically (one MULTI/EXEC: SET NX with expiry, INCR, PTTL)
  * - After 5 attempts, locked out for 15 minutes from the first attempt
  * - Successful verification clears the attempt history
  *
@@ -64,21 +64,29 @@ export async function incrementWindowCounter(
   max: number,
   windowSeconds: number,
 ): Promise<{ allowed: boolean; retryAfterMs?: number }> {
-  const redis = getRedis();
-  const count = await redis.incr(redisKey);
-  if (count === 1) {
-    await redis.expire(redisKey, windowSeconds);
+  // One atomic step: create the counter with its expiry if absent, count,
+  // and read the time left, so a counter never exists without an expiry.
+  const results = await getRedis()
+    .multi()
+    .set(redisKey, 0, "EX", windowSeconds, "NX")
+    .incr(redisKey)
+    .pttl(redisKey)
+    .exec();
+  if (!results) {
+    throw new Error("Rate-limit counter update was not applied.");
   }
+  for (const [err] of results) {
+    if (err) throw err;
+  }
+  const count = Number(results[1]![1]);
   if (count <= max) {
     return { allowed: true };
   }
-  const ttl = await redis.ttl(redisKey);
-  if (ttl < 0) {
-    // Counter without an expiry (interrupted between INCR and EXPIRE): repair.
-    await redis.expire(redisKey, windowSeconds);
-  }
-  const retryAfterMs = (ttl > 0 ? ttl : windowSeconds) * 1000;
-  return { allowed: false, retryAfterMs };
+  const pttl = Number(results[2]![1]);
+  return {
+    allowed: false,
+    retryAfterMs: pttl > 0 ? pttl : windowSeconds * 1000,
+  };
 }
 
 /**

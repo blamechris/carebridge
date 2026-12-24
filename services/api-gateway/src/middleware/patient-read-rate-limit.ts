@@ -100,7 +100,7 @@ export function makePatientReadRateLimitHook(
   ): Promise<FastifyReply | void> {
     // Identify which procedure (if any) this request targets. When several
     // are named, the one with the lowest limit applies.
-    const named = resolveTrpcProcedures(req.url);
+    const named = resolveTrpcProcedures(req);
     let procedure: string | undefined;
     for (const m of PROCEDURE_MATCHERS) {
       if (!named.includes(m.name)) continue;

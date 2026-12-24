@@ -2,17 +2,12 @@ import Fastify from "fastify";
 import cors from "@fastify/cors";
 import cookie from "@fastify/cookie";
 import helmet from "@fastify/helmet";
-import rateLimit from "@fastify/rate-limit";
-import { fastifyTRPCPlugin } from "@trpc/server/adapters/fastify";
 import Redis from "ioredis";
 import { appRouter } from "./router.js";
 import { createContext } from "./context.js";
-import { trpcRequestOptions, globalRequestLimit } from "./trpc-request-options.js";
+import { registerRequestLimits, registerTrpc } from "./request-limits.js";
 import { authMiddleware } from "./middleware/auth.js";
 import { auditMiddleware } from "./middleware/audit.js";
-import { makeAcceptInviteRateLimitHook } from "./middleware/accept-invite-rate-limit.js";
-import { makePatientReadRateLimitHook } from "./middleware/patient-read-rate-limit.js";
-import { makeFhirExportRateLimitHook } from "./middleware/fhir-export-rate-limit.js";
 import { registerNotificationSSE } from "./routes/notifications-sse.js";
 import { registerFhirRestRoutes } from "./routes/fhir-rest.js";
 import { registerEpicAuthRoutes } from "./routes/epic-auth.js";
@@ -119,71 +114,19 @@ async function main() {
     parseOptions: {},
   });
 
-  // Global rate limit: 100 requests per minute per IP across all API endpoints.
-  // Protects PHI endpoints from enumeration and abuse.
-  //
-  // The auth.login procedure gets a stricter per-IP limit of 5 req/min
-  // in production. At ~30 ms/scrypt check, the default would allow
-  // ~3300 guesses/second; this cap reduces that to 5 attempts per minute
-  // per IP. In development, the login limit is raised to 60 req/min to
-  // avoid blocking manual and automated testing.
-  const isDev = process.env.NODE_ENV === "development";
-  await server.register(rateLimit, {
-    global: true,
-    max: (req, _key) => globalRequestLimit(req.url, isDev),
-    timeWindow: "1 minute",
+  // Per-IP, accept-invite, auth and per-user limits, in that order.
+  // See ./request-limits.ts.
+  await registerRequestLimits(server, {
     redis: redisClient,
-    keyGenerator: (req) => req.ip,
-    errorResponseBuilder: (_req, context) => ({
-      statusCode: 429,
-      error: "Too Many Requests",
-      message: `Rate limit exceeded. Try again in ${Math.ceil(context.ttl / 1000)} seconds.`,
-    }),
+    isDev: process.env.NODE_ENV === "development",
+    auth: authMiddleware,
   });
 
-  // Hardened per-endpoint rate limit for family invite acceptance (issue #313):
-  // 10 attempts/hour/IP in production, raised in dev for manual testing.
-  server.addHook(
-    "onRequest",
-    makeAcceptInviteRateLimitHook({
-      redis: redisClient,
-      max: isDev ? 100 : 10,
-    }),
-  );
-
-  // Per-user rate limit for FHIR exports (issue #234):
-  // 5 exports/hour/user to prevent bulk data exfiltration.
-  // Must run as preHandler (after auth) so req.user is populated.
-  server.addHook(
-    "preHandler",
-    makeFhirExportRateLimitHook({
-      redis: redisClient,
-    }),
-  );
-
-  // Per-user rate limit for patient record reads (issue #552):
-  // 60 req/min for getSummary, 120 req/min for getById.
-  // Must run as preHandler (after auth) so req.user is populated.
-  server.addHook(
-    "preHandler",
-    makePatientReadRateLimitHook({
-      redis: redisClient,
-    }),
-  );
-
   // --- Hooks ---
-  server.addHook("preHandler", authMiddleware);
   server.addHook("onResponse", auditMiddleware);
 
   // --- tRPC ---
-  await server.register(fastifyTRPCPlugin, {
-    prefix: "/trpc",
-    trpcOptions: {
-      ...trpcRequestOptions,
-      router: appRouter,
-      createContext,
-    },
-  });
+  await registerTrpc(server, { router: appRouter, createContext });
 
   // --- Session cookie endpoints ---
   //

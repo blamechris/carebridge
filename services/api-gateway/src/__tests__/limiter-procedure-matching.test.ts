@@ -14,9 +14,11 @@ function mockRedis() {
   };
 }
 
-function req(url: string) {
+/** `path` is the routed `:path` parameter (decoded once by the router). */
+function req(path: string) {
   return {
-    url,
+    routeOptions: { url: "/trpc/:path" },
+    params: { path },
     ip: "1.2.3.4",
     user: { id: "user-1" },
     log: { warn: vi.fn() },
@@ -28,12 +30,11 @@ const reply = () => ({ code: vi.fn().mockReturnThis(), send: vi.fn(), header: vi
 describe("acceptInvite limiter", () => {
   const NAME = "familyAccess.acceptInvite";
   it.each([
-    ["plain path", `/trpc/${NAME}`, true],
-    ["query string", `/trpc/${NAME}?x=1`, true],
-    ["encoded dot", "/trpc/familyAccess%2EacceptInvite", true],
-    ["comma list", `/trpc/me.get,${NAME}`, true],
-    ["name with the same start", `/trpc/${NAME}Preview`, false],
-    ["unrelated", "/trpc/auth.login", false],
+    ["plain path", `${NAME}`, true],
+    ["encoded dot", "familyAccess%2EacceptInvite", true],
+    ["comma list", `me.get,${NAME}`, true],
+    ["name with the same start", `${NAME}Preview`, false],
+    ["unrelated", "auth.login", false],
   ])("%s", async (_n, url, limited) => {
     const redis = mockRedis();
     await makeAcceptInviteRateLimitHook({ redis: redis as never, max: 10 })(
@@ -47,11 +48,10 @@ describe("acceptInvite limiter", () => {
 describe("fhir export limiter", () => {
   const NAME = "fhir.exportPatient";
   it.each([
-    ["plain path", `/trpc/${NAME}`, true],
-    ["query string", `/trpc/${NAME}?x=1`, true],
-    ["encoded dot", "/trpc/fhir%2EexportPatient", true],
-    ["comma list", `/trpc/me.get,${NAME}`, true],
-    ["name with the same start", `/trpc/${NAME}Status`, false],
+    ["plain path", `${NAME}`, true],
+    ["encoded dot", "fhir%2EexportPatient", true],
+    ["comma list", `me.get,${NAME}`, true],
+    ["name with the same start", `${NAME}Status`, false],
   ])("%s", async (_n, url, limited) => {
     const redis = mockRedis();
     await makeFhirExportRateLimitHook({
@@ -70,10 +70,9 @@ describe("patient read limiter", () => {
     });
 
   it.each([
-    ["plain path", "/trpc/patients.getById", "patientRead:getById:"],
-    ["query string", "/trpc/patients.getById?x=1", "patientRead:getById:"],
-    ["encoded dot", "/trpc/patients%2EgetSummary", "patientRead:getSummary:"],
-    ["comma list", "/trpc/me.get,patients.getById", "patientRead:getById:"],
+    ["plain path", "patients.getById", "patientRead:getById:"],
+    ["encoded dot", "patients%2EgetSummary", "patientRead:getSummary:"],
+    ["comma list", "me.get,patients.getById", "patientRead:getById:"],
   ])("%s", async (_n, url, keyPart) => {
     const redis = mockRedis();
     await hook(redis)(req(url), reply());
@@ -83,7 +82,7 @@ describe("patient read limiter", () => {
 
   it("applies the lowest limit when several limited procedures are named", async () => {
     const redis = mockRedis();
-    await hook(redis)(req("/trpc/patients.getById,patients.getSummary"), reply());
+    await hook(redis)(req("patients.getById,patients.getSummary"), reply());
     expect((redis.incr.mock.calls[0] as unknown as string[])[0]).toContain(
       "getSummary",
     );
@@ -91,7 +90,7 @@ describe("patient read limiter", () => {
 
   it("ignores a name that only starts with a limited procedure name", async () => {
     const redis = mockRedis();
-    await hook(redis)(req("/trpc/patients.getByIdHistory"), reply());
+    await hook(redis)(req("patients.getByIdHistory"), reply());
     expect(redis.incr).not.toHaveBeenCalled();
   });
 });

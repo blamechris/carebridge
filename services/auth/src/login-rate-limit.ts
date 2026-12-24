@@ -2,9 +2,10 @@
  * Per-account counter of failed sign-ins.
  *
  * - 10 failed attempts per 15-minute window, keyed on a SHA-256 of the
- *   normalized (trimmed, lower-cased) email so the raw address is never
- *   stored in Redis.
- * - The count is atomic (INCR + EXPIRE on the first increment) and taken
+ *   email exactly as the account lookup receives it (no further
+ *   normalization), so the raw address is never stored in Redis and two
+ *   spellings that name different accounts never share a count.
+ * - The count is atomic (one MULTI/EXEC with the expiry set at creation) and taken
  *   before the password check.
  * - A successful password check clears the count.
  * - The key is derived from the submitted email only, so an existing and a
@@ -25,7 +26,7 @@ const KEY_PREFIX = "login:failed:";
 function loginKey(email: string): string {
   const digest = crypto
     .createHash("sha256")
-    .update(email.trim().toLowerCase())
+    .update(email)
     .digest("hex");
   return `${KEY_PREFIX}${digest}`;
 }
@@ -37,13 +38,14 @@ function loginKey(email: string): string {
  * check; a successful password check clears the count, so only failed
  * attempts accumulate.
  */
-export async function consumeLoginAttempt(email: string): Promise<boolean> {
-  const result = await incrementWindowCounter(
+export async function consumeLoginAttempt(
+  email: string,
+): Promise<{ allowed: boolean; retryAfterMs?: number }> {
+  return incrementWindowCounter(
     loginKey(email),
     LOGIN_MAX_FAILED_ATTEMPTS,
     LOGIN_WINDOW_SECONDS,
   );
-  return result.allowed;
 }
 
 /** Clear the failed-sign-in count after a successful password check. */

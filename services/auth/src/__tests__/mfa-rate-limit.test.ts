@@ -1,79 +1,13 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from "vitest";
 
 // Mock ioredis with an in-memory store before importing the module
-const store = new Map<string, { value: string; expiresAt: number }>();
+const store = vi.hoisted(
+  () => new Map<string, { value: string; expiresAt: number }>(),
+);
 
-vi.mock("ioredis", () => {
-  class MockRedis {
-    async get(key: string): Promise<string | null> {
-      const entry = store.get(key);
-      if (!entry) return null;
-      if (Date.now() >= entry.expiresAt) {
-        store.delete(key);
-        return null;
-      }
-      return entry.value;
-    }
-
-    async set(key: string, value: string, _mode?: string, ttl?: number): Promise<"OK"> {
-      const expiresAt = ttl ? Date.now() + ttl * 1000 : Infinity;
-      store.set(key, { value, expiresAt });
-      return "OK";
-    }
-
-    async del(...keys: string[]): Promise<number> {
-      let deleted = 0;
-      for (const key of keys) {
-        if (store.delete(key)) deleted++;
-      }
-      return deleted;
-    }
-
-    async incr(key: string): Promise<number> {
-      const entry = store.get(key);
-      const live = entry && Date.now() < entry.expiresAt ? entry : undefined;
-      const next = Number(live?.value ?? 0) + 1;
-      store.set(key, { value: String(next), expiresAt: live?.expiresAt ?? Infinity });
-      return next;
-    }
-
-    async expire(key: string, seconds: number): Promise<number> {
-      const entry = store.get(key);
-      if (!entry) return 0;
-      entry.expiresAt = Date.now() + seconds * 1000;
-      return 1;
-    }
-
-    async ttl(key: string): Promise<number> {
-      const entry = store.get(key);
-      if (!entry || Date.now() >= entry.expiresAt) return -2;
-      return entry.expiresAt === Infinity ? -1 : Math.ceil((entry.expiresAt - Date.now()) / 1000);
-    }
-
-    async exists(key: string): Promise<number> {
-      const entry = store.get(key);
-      if (!entry) return 0;
-      if (Date.now() >= entry.expiresAt) {
-        store.delete(key);
-        return 0;
-      }
-      return 1;
-    }
-
-    async keys(pattern: string): Promise<string[]> {
-      const prefix = pattern.replace("*", "");
-      const now = Date.now();
-      const result: string[] = [];
-      for (const [k, v] of store) {
-        if (k.startsWith(prefix) && now < v.expiresAt) {
-          result.push(k);
-        }
-      }
-      return result;
-    }
-  }
-
-  return { default: MockRedis };
+vi.mock("ioredis", async () => {
+  const { createMockRedisClass } = await import("./helpers/mock-redis.js");
+  return { default: createMockRedisClass(store) };
 });
 
 import {

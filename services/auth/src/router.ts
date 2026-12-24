@@ -25,6 +25,7 @@ import {
 import {
   consumeMFAAttempt,
   clearMFAAttempts,
+  incrementWindowCounter,
 } from "./mfa-rate-limit.js";
 import {
   consumeLoginAttempt,
@@ -260,6 +261,10 @@ function buildUserResponse(row: {
 
 // ---------- Sign-in and code-entry limits ----------
 
+const PASSWORD_CHECK_KEY_PREFIX = "pwd:rate:";
+const PASSWORD_CHECK_MAX_ATTEMPTS = 5;
+const PASSWORD_CHECK_WINDOW_SECONDS = 15 * 60;
+
 let _dummyPasswordHash: Promise<string> | null = null;
 
 /**
@@ -268,7 +273,13 @@ let _dummyPasswordHash: Promise<string> | null = null;
  */
 function getDummyPasswordHash(): Promise<string> {
   if (!_dummyPasswordHash) {
-    _dummyPasswordHash = hashPassword(crypto.randomBytes(16).toString("hex"));
+    _dummyPasswordHash = hashPassword(
+      crypto.randomBytes(16).toString("hex"),
+    ).catch((err) => {
+      // Do not keep a failed attempt; the next request tries again.
+      _dummyPasswordHash = null;
+      throw err;
+    });
   }
   return _dummyPasswordHash;
 }
@@ -280,12 +291,17 @@ function getDummyPasswordHash(): Promise<string> {
 async function enforceMFACodeLimit(userId: string): Promise<void> {
   const rateLimit = await consumeMFAAttempt(userId);
   if (!rateLimit.allowed) {
-    const retryMinutes = Math.ceil((rateLimit.retryAfterMs ?? 0) / 60_000);
     throw new TRPCError({
       code: "TOO_MANY_REQUESTS",
-      message: `Too many MFA attempts. Try again in ${retryMinutes} minute${retryMinutes === 1 ? "" : "s"}.`,
+      message: `Too many MFA attempts. ${retryInText(rateLimit.retryAfterMs)}`,
     });
   }
+}
+
+/** "Try again in N minute(s)." for a remaining time in milliseconds. */
+function retryInText(retryAfterMs: number | undefined): string {
+  const minutes = Math.max(1, Math.ceil((retryAfterMs ?? 0) / 60_000));
+  return `Try again in ${minutes} minute${minutes === 1 ? "" : "s"}.`;
 }
 
 // ---------- Router ----------
@@ -299,10 +315,11 @@ export const authRouter = t.router({
     const db = getDb();
 
     // Same refusal whether or not the account exists.
-    if (!(await consumeLoginAttempt(input.email))) {
+    const attempt = await consumeLoginAttempt(input.email);
+    if (!attempt.allowed) {
       throw new TRPCError({
         code: "TOO_MANY_REQUESTS",
-        message: "Too many sign-in attempts. Try again later.",
+        message: `Too many sign-in attempts. ${retryInText(attempt.retryAfterMs)}`,
       });
     }
 
@@ -436,16 +453,24 @@ export const authRouter = t.router({
         const matchIdx = verifyRecoveryCode(code, hashedCodes);
 
         if (matchIdx >= 0) {
-          verified = true;
-          // Remove used recovery code
+          // Remove the used code. The write only applies if the list is
+          // still the one that was read, so a code is spent once even when
+          // two requests present it together.
           hashedCodes.splice(matchIdx, 1);
-          await db
+          const updated = await db
             .update(users)
             .set({
               recovery_codes: JSON.stringify(hashedCodes),
               updated_at: new Date().toISOString(),
             })
-            .where(eq(users.id, row.id));
+            .where(
+              and(
+                eq(users.id, row.id),
+                eq(users.recovery_codes, row.recovery_codes),
+              ),
+            )
+            .returning({ id: users.id });
+          verified = updated.length > 0;
         }
       }
 
@@ -752,6 +777,19 @@ export const authRouter = t.router({
 
       const row = rows[0]!;
 
+      // Checking the current password is limited per account.
+      const attempt = await incrementWindowCounter(
+        `${PASSWORD_CHECK_KEY_PREFIX}${ctx.user.id}`,
+        PASSWORD_CHECK_MAX_ATTEMPTS,
+        PASSWORD_CHECK_WINDOW_SECONDS,
+      );
+      if (!attempt.allowed) {
+        throw new TRPCError({
+          code: "TOO_MANY_REQUESTS",
+          message: `Too many attempts. ${retryInText(attempt.retryAfterMs)}`,
+        });
+      }
+
       // Verify current password.
       if (!(await checkPassword(input.currentPassword, row.password_hash))) {
         throw new TRPCError({
@@ -759,6 +797,7 @@ export const authRouter = t.router({
           message: "Current password is incorrect.",
         });
       }
+      await getRedis().del(`${PASSWORD_CHECK_KEY_PREFIX}${ctx.user.id}`);
 
       // Reject the new password if it matches the current one.
       if (input.currentPassword === input.newPassword) {
@@ -874,11 +913,9 @@ export const authRouter = t.router({
     .mutation(async ({ ctx, input }) => {
       const db = getDb();
 
-      await enforceMFACodeLimit(ctx.user.id);
-
       // Fetch the stored (but not yet enabled) secret
       const rows = await db
-        .select({ mfa_secret: users.mfa_secret })
+        .select({ mfa_secret: users.mfa_secret, mfa_enabled: users.mfa_enabled })
         .from(users)
         .where(eq(users.id, ctx.user.id))
         .limit(1);
@@ -890,6 +927,15 @@ export const authRouter = t.router({
           message: "MFA setup has not been initiated. Call mfaSetup first.",
         });
       }
+      if (row.mfa_enabled === true) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "MFA is already enabled.",
+        });
+      }
+
+      // Only a code that is going to be checked counts as an attempt.
+      await enforceMFACodeLimit(ctx.user.id);
 
       // Reject replayed TOTP codes
       if (await isTOTPCodeUsed(ctx.user.id, input.code)) {
@@ -932,8 +978,6 @@ export const authRouter = t.router({
     .mutation(async ({ ctx, input }) => {
       const db = getDb();
 
-      await enforceMFACodeLimit(ctx.user.id);
-
       // Fetch the stored secret
       const rows = await db
         .select({ mfa_secret: users.mfa_secret, mfa_enabled: users.mfa_enabled })
@@ -948,6 +992,9 @@ export const authRouter = t.router({
           message: "MFA is not currently enabled.",
         });
       }
+
+      // Only a code that is going to be checked counts as an attempt.
+      await enforceMFACodeLimit(ctx.user.id);
 
       // Reject replayed TOTP codes
       if (await isTOTPCodeUsed(ctx.user.id, input.code)) {

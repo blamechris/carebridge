@@ -234,6 +234,19 @@ vi.mock("ioredis", () => ({
     async ttl() {
       return 900;
     }
+    multi() {
+      const chain = {
+        set: () => chain,
+        incr: () => chain,
+        pttl: () => chain,
+        exec: async () => [
+          [null, "OK"],
+          [null, 1],
+          [null, 900_000],
+        ],
+      };
+      return chain;
+    }
   },
 }));
 
