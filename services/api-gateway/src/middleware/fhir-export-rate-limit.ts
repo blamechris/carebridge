@@ -15,13 +15,14 @@ import type { FastifyRequest, FastifyReply } from "fastify";
 import type Redis from "ioredis";
 import { getDb, auditLog } from "@carebridge/db-schema";
 import crypto from "node:crypto";
+import { requestTargetsProcedure } from "./trpc-procedure.js";
 
 export const FHIR_EXPORT_WINDOW_SECONDS = 3600;
 export const FHIR_EXPORT_MAX_DEFAULT = 5;
 export const FHIR_EXPORT_KEY_PREFIX = "ratelimit:fhirExport:";
 
-/** URL prefix for the exportPatient tRPC procedure. */
-const EXPORT_URL_PREFIX = "/trpc/fhir.exportPatient";
+/** Procedure name for the exportPatient tRPC procedure. */
+const EXPORT_PROCEDURE = "fhir.exportPatient";
 
 /** Audit event shape emitted when a rate limit is exceeded. */
 export interface FhirExportAuditEvent {
@@ -88,7 +89,7 @@ export function makeFhirExportRateLimitHook(
     reply: FastifyReply,
   ): Promise<FastifyReply | void> {
     // Only apply to the exportPatient procedure.
-    if (!req.url?.startsWith(EXPORT_URL_PREFIX)) return;
+    if (!requestTargetsProcedure(req, [EXPORT_PROCEDURE])) return;
 
     // Must have an authenticated user — this hook runs as preHandler after
     // authMiddleware, so req.user should be populated. Guard defensively.

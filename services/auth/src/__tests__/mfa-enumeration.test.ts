@@ -8,63 +8,13 @@ import { createMockDb, type MockDb } from "@carebridge/test-utils";
 
 // In-memory Redis store so the router's pending MFA session lookup is
 // controllable per-test.
-const redisStore = new Map<string, { value: string; expiresAt: number }>();
+const redisStore = vi.hoisted(
+  () => new Map<string, { value: string; expiresAt: number }>(),
+);
 
-vi.mock("ioredis", () => {
-  class MockRedis {
-    async get(key: string): Promise<string | null> {
-      const entry = redisStore.get(key);
-      if (!entry) return null;
-      if (Date.now() >= entry.expiresAt) {
-        redisStore.delete(key);
-        return null;
-      }
-      return entry.value;
-    }
-
-    async set(
-      key: string,
-      value: string,
-      _mode?: string,
-      ttl?: number,
-    ): Promise<"OK"> {
-      const expiresAt = ttl ? Date.now() + ttl * 1000 : Infinity;
-      redisStore.set(key, { value, expiresAt });
-      return "OK";
-    }
-
-    async del(...keys: string[]): Promise<number> {
-      let deleted = 0;
-      for (const key of keys) {
-        if (redisStore.delete(key)) deleted++;
-      }
-      return deleted;
-    }
-
-    async exists(key: string): Promise<number> {
-      const entry = redisStore.get(key);
-      if (!entry) return 0;
-      if (Date.now() >= entry.expiresAt) {
-        redisStore.delete(key);
-        return 0;
-      }
-      return 1;
-    }
-
-    async keys(pattern: string): Promise<string[]> {
-      const prefix = pattern.replace("*", "");
-      const now = Date.now();
-      const result: string[] = [];
-      for (const [k, v] of redisStore) {
-        if (k.startsWith(prefix) && now < v.expiresAt) {
-          result.push(k);
-        }
-      }
-      return result;
-    }
-  }
-
-  return { default: MockRedis };
+vi.mock("ioredis", async () => {
+  const { createMockRedisClass } = await import("./helpers/mock-redis.js");
+  return { default: createMockRedisClass(redisStore) };
 });
 
 vi.mock("@carebridge/redis-config", () => ({

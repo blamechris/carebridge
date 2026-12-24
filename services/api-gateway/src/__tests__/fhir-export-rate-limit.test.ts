@@ -4,6 +4,7 @@
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { FhirExportAuditEvent } from "../middleware/fhir-export-rate-limit.js";
+import { routedFields } from "./helpers/routed-request.js";
 
 vi.mock("@carebridge/db-schema", () => ({
   getDb: vi.fn(),
@@ -55,6 +56,7 @@ function makeReq(
   ip: string = "1.2.3.4",
 ) {
   return {
+    ...routedFields(url),
     url,
     ip,
     user: {

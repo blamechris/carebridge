@@ -4,6 +4,7 @@
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { RateLimitAuditEvent } from "../middleware/patient-read-rate-limit.js";
+import { routedFields } from "./helpers/routed-request.js";
 
 // Dynamic import so the module-level db-schema import in the middleware
 // is intercepted by vi.mock before resolution.
@@ -57,6 +58,7 @@ function makeReq(
   ip: string = "1.2.3.4",
 ) {
   return {
+    ...routedFields(url),
     url,
     ip,
     user: {
