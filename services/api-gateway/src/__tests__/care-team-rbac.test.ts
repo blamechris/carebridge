@@ -24,11 +24,14 @@ const mocks = vi.hoisted(() => {
 
   const state: {
     limitResults: unknown[][];
+    /** Rows for a select that ends at `.where()` (no `.limit()`). */
+    whereResults: unknown[][];
     insertedRows: { table: string; row: Record<string, unknown> }[];
     updatedRows: { table: string; set: Record<string, unknown> }[];
     failTransactionAfterFirstInsert: boolean;
   } = {
     limitResults: [],
+    whereResults: [],
     insertedRows: [],
     updatedRows: [],
     failTransactionAfterFirstInsert: false,
@@ -37,6 +40,7 @@ const mocks = vi.hoisted(() => {
   // Default: acting clinician is on the patient's care team. Individual tests
   // override via mockResolvedValueOnce(false) to exercise the FORBIDDEN path.
   // Signature mirrors `middleware/rbac.ts#assertCareTeamAccess`.
+  const invalidateCareTeamCache = fn(async (_userId: string, _patientId: string) => undefined);
   const assertCareTeamAccess = fn(
     async (_userId: string, _patientId: string): Promise<boolean> => true,
   );
@@ -50,6 +54,8 @@ const mocks = vi.hoisted(() => {
     chain.from = fn(() => chain);
     chain.where = fn(() => chain);
     chain.limit = fn(async () => state.limitResults.shift() ?? []);
+    chain.then = (resolve: (rows: unknown[]) => unknown) =>
+      Promise.resolve(state.whereResults.shift() ?? []).then(resolve);
     return chain;
   }
 
@@ -96,7 +102,7 @@ const mocks = vi.hoisted(() => {
     }),
   };
 
-  return { state, mockDb, assertCareTeamAccess };
+  return { state, mockDb, assertCareTeamAccess, invalidateCareTeamCache };
 });
 
 vi.mock("@carebridge/db-schema", () => ({
@@ -129,6 +135,8 @@ vi.mock("drizzle-orm", () => ({
 vi.mock("../middleware/rbac.js", () => ({
   assertCareTeamAccess: (userId: string, patientId: string) =>
     mocks.assertCareTeamAccess(userId, patientId),
+  invalidateCareTeamCache: (userId: string, patientId: string) =>
+    mocks.invalidateCareTeamCache(userId, patientId),
 }));
 
 import { careTeamRbacRouter } from "../routers/care-team.js";
@@ -163,6 +171,7 @@ const assignmentRows = () => mocks.state.insertedRows.filter((r) => r.table === 
 
 function reset() {
   mocks.state.limitResults = [];
+  mocks.state.whereResults = [];
   mocks.state.insertedRows = [];
   mocks.state.updatedRows = [];
   mocks.state.failTransactionAfterFirstInsert = false;
@@ -372,6 +381,39 @@ describe("careTeam.removeMember (soft delete)", () => {
     });
   });
 
+  it("ends the provider's active assignment for the patient and invalidates the cache", async () => {
+    mocks.state.limitResults = [[existing]];
+    mocks.state.whereResults = [[{ id: ASSIGNMENT_ID, role: "nurse" }]];
+    const result = await callerFor(makeUser("physician")).removeMember({ member_id: MEMBER_ID });
+
+    expect(result).toMatchObject({ removed: true, ended_assignments: 1 });
+    const assignmentUpdate = mocks.state.updatedRows.find(
+      (r) => r.table === "care_team_assignments",
+    );
+    expect(assignmentUpdate!.set.removed_at).toEqual(expect.any(String));
+    const revokeAudit = auditRows().find(
+      (r) => r.row.action === "care_team_revoke_assignment",
+    );
+    expect(revokeAudit!.row).toMatchObject({
+      resource_id: ASSIGNMENT_ID,
+      patient_id: PATIENT_ID,
+      procedure_name: "careTeam.removeMember",
+    });
+    expect(mocks.invalidateCareTeamCache).toHaveBeenCalledWith(
+      TARGET_PROVIDER_ID,
+      PATIENT_ID,
+    );
+  });
+
+  it("leaves assignments alone when the provider has none active", async () => {
+    mocks.state.limitResults = [[existing]];
+    const result = await callerFor(makeUser("physician")).removeMember({ member_id: MEMBER_ID });
+    expect(result).toMatchObject({ removed: true, ended_assignments: 0 });
+    expect(
+      mocks.state.updatedRows.some((r) => r.table === "care_team_assignments"),
+    ).toBe(false);
+  });
+
   it("rejects nurse (FORBIDDEN)", async () => {
     await expect(
       callerFor(makeUser("nurse")).removeMember({ member_id: MEMBER_ID }),
@@ -568,6 +610,10 @@ describe("careTeam.assignments.revoke", () => {
       resource_id: ASSIGNMENT_ID,
       patient_id: PATIENT_ID,
     });
+    expect(mocks.invalidateCareTeamCache).toHaveBeenCalledWith(
+      TARGET_PROVIDER_ID,
+      PATIENT_ID,
+    );
   });
 
   it("rejects nurse (FORBIDDEN)", async () => {

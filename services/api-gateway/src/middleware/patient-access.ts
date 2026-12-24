@@ -118,6 +118,17 @@ export const PatientAccess = {
     caregiverScope: "view_appointments",
   } as PatientAccessRule,
 
+  /**
+   * Read or post in a patient's message threads. Patients use their own;
+   * caregivers may read with `view_and_message` (writes are blocked by the
+   * router); clinicians need current care-team access.
+   */
+  messaging: {
+    name: "messaging",
+    self: true,
+    caregiverScope: "view_and_message",
+  } as PatientAccessRule,
+
   /** Add to the patient's own symptom journal. First-person only. */
   selfReport: {
     name: "self-report",

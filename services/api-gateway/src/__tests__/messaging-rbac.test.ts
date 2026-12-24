@@ -171,6 +171,13 @@ vi.mock("@carebridge/redis-config", () => ({
   CLINICAL_EVENTS_JOB_OPTIONS: {},
 }));
 
+const care = vi.hoisted(() => ({ onTeam: true }));
+
+vi.mock("../middleware/rbac.js", () => ({
+  assertCareTeamAccess: vi.fn(async () => care.onTeam),
+  assertPermission: vi.fn(),
+}));
+
 vi.mock("bullmq", () => ({
   Queue: class {
     add() {
@@ -344,7 +351,9 @@ describe("messaging router — caregiver view_and_message scope (issue #909)", (
         ],
         // 2) users -> patient record id mapping
         [{ id: PATIENT_USER_ID, patient_id: PATIENT_RECORD_ID }],
-        // 3) conversations for those patients
+        // 3) shared messaging rule: active relationship and its scopes
+        [{ id: "rel-1", access_scopes: ["view_and_message"] as ScopeToken[] }],
+        // 4) conversations for those patients
         [
           {
             id: CONVERSATION_ID,
@@ -361,8 +370,10 @@ describe("messaging router — caregiver view_and_message scope (issue #909)", (
 
     it("caregiver with only view_summary sees no conversations", async () => {
       mocks.setQueue([
-        // family_relationships filter drops non-view_and_message rows
-        [],
+        [{ patient_user_id: PATIENT_USER_ID }],
+        [{ id: PATIENT_USER_ID, patient_id: PATIENT_RECORD_ID }],
+        // the shared rule drops a relationship without view_and_message
+        [{ id: "rel-1", access_scopes: ["view_summary"] as ScopeToken[] }],
       ]);
       const c = caller(makeUser("family_caregiver", CAREGIVER_ID));
       const rows = await c.listConversations();
@@ -565,12 +576,17 @@ describe("messaging router — conversation creation", () => {
 // ---------------------------------------------------------------------------
 
 describe("messaging router — participant-based access regression", () => {
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => {
+    vi.clearAllMocks();
+    care.onTeam = true;
+  });
 
   it("clinician participant can read a conversation (participant path)", async () => {
     mocks.setQueue([
       // assertConversationAccess participant lookup
       [{ id: "p-1", conversation_id: CONVERSATION_ID, user_id: CLINICIAN_ID }],
+      // conversation lookup for the care-team rule
+      [{ patient_id: PATIENT_RECORD_ID }],
       // conversations select
       [{ id: CONVERSATION_ID, patient_id: PATIENT_RECORD_ID, subject: "s" }],
       // participants select
@@ -625,15 +641,87 @@ describe("messaging router — participant-based access regression", () => {
     ).resolves.toMatchObject({ id: expect.any(String) });
   });
 
-  it("clinician participant can sendMessage (write path unchanged)", async () => {
+  it("clinician participant on the team can sendMessage", async () => {
     mocks.setQueue([
       [{ id: "p-1", conversation_id: CONVERSATION_ID, user_id: CLINICIAN_ID }],
+      [{ patient_id: PATIENT_RECORD_ID }],
     ]);
     const clinician = makeUser("physician", CLINICIAN_ID);
     const c = caller(clinician);
     await expect(
       c.sendMessage({ conversationId: CONVERSATION_ID, body: "checkup" }),
     ).resolves.toMatchObject({ id: expect.any(String) });
+  });
+});
+
+describe("messaging router — clinicians follow current care-team membership", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    care.onTeam = false;
+  });
+
+  const participantRow = [
+    { id: "p-1", conversation_id: CONVERSATION_ID, user_id: CLINICIAN_ID },
+  ];
+
+  it("getConversation is FORBIDDEN for a participant who left the team", async () => {
+    mocks.setQueue([participantRow, [{ patient_id: PATIENT_RECORD_ID }]]);
+    await expect(
+      caller(makeUser("physician", CLINICIAN_ID)).getConversation({
+        conversationId: CONVERSATION_ID,
+      }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+  });
+
+  it("listMessages is FORBIDDEN for a participant who left the team", async () => {
+    mocks.setQueue([participantRow, [{ patient_id: PATIENT_RECORD_ID }]]);
+    await expect(
+      caller(makeUser("nurse", CLINICIAN_ID)).listMessages({
+        conversationId: CONVERSATION_ID,
+      }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+  });
+
+  it("sendMessage is FORBIDDEN for a participant who left the team", async () => {
+    mocks.setQueue([participantRow, [{ patient_id: PATIENT_RECORD_ID }]]);
+    await expect(
+      caller(makeUser("specialist", CLINICIAN_ID)).sendMessage({
+        conversationId: CONVERSATION_ID,
+        body: "hello",
+      }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+  });
+
+  it("markRead is FORBIDDEN for a participant who left the team", async () => {
+    mocks.setQueue([
+      [{ id: MESSAGE_ID, conversation_id: CONVERSATION_ID, read_by: [] }],
+      participantRow,
+      [{ patient_id: PATIENT_RECORD_ID }],
+    ]);
+    await expect(
+      caller(makeUser("physician", CLINICIAN_ID)).markRead({ messageId: MESSAGE_ID }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+  });
+
+  it("listConversations leaves out threads for patients the clinician no longer reaches", async () => {
+    mocks.setQueue([
+      [{ conversation_id: CONVERSATION_ID }],
+      [{ id: CONVERSATION_ID, patient_id: PATIENT_RECORD_ID, subject: "s" }],
+    ]);
+    expect(
+      await caller(makeUser("physician", CLINICIAN_ID)).listConversations(),
+    ).toEqual([]);
+  });
+
+  it("listConversations keeps threads for patients the clinician still reaches", async () => {
+    care.onTeam = true;
+    mocks.setQueue([
+      [{ conversation_id: CONVERSATION_ID }],
+      [{ id: CONVERSATION_ID, patient_id: PATIENT_RECORD_ID, subject: "s" }],
+    ]);
+    expect(
+      await caller(makeUser("physician", CLINICIAN_ID)).listConversations(),
+    ).toHaveLength(1);
   });
 });
 

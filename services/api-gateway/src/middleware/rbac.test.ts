@@ -231,6 +231,57 @@ describe("emergency access fallback", () => {
   });
 });
 
+describe("emergency-derived answers are re-evaluated on every use", () => {
+  beforeEach(() => {
+    clearCareTeamCache();
+    careTeamSelectMock.mockReset();
+    emergencySelectMock.mockReset();
+    auditInsertMock.mockReset();
+  });
+
+  it("answers false on the next call once the grant is revoked or expired", async () => {
+    careTeamSelectMock.mockResolvedValue([]);
+    emergencySelectMock.mockResolvedValueOnce([{ id: "ea-1" }]); // active
+    emergencySelectMock.mockResolvedValueOnce([]); // revoked / expired since
+
+    expect(await assertCareTeamAccess("user-re-1", "patient-1")).toBe(true);
+    expect(await assertCareTeamAccess("user-re-1", "patient-1")).toBe(false);
+    expect(emergencySelectMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("writes one audit row per use", async () => {
+    careTeamSelectMock.mockResolvedValue([]);
+    emergencySelectMock.mockResolvedValue([{ id: "ea-2" }]);
+
+    await assertCareTeamAccess("user-re-2", "patient-1");
+    await assertCareTeamAccess("user-re-2", "patient-1");
+    await Promise.resolve();
+
+    expect(auditInsertMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("still caches an assignment-derived answer", async () => {
+    careTeamSelectMock.mockResolvedValueOnce([{ id: "ct-1" }]);
+
+    await assertCareTeamAccess("user-re-3", "patient-1");
+    await assertCareTeamAccess("user-re-3", "patient-1");
+
+    expect(careTeamSelectMock).toHaveBeenCalledTimes(1);
+    expect(emergencySelectMock).not.toHaveBeenCalled();
+  });
+
+  it("still caches a no-access answer", async () => {
+    careTeamSelectMock.mockResolvedValueOnce([]);
+    emergencySelectMock.mockResolvedValueOnce([]);
+
+    await assertCareTeamAccess("user-re-4", "patient-1");
+    await assertCareTeamAccess("user-re-4", "patient-1");
+
+    expect(careTeamSelectMock).toHaveBeenCalledTimes(1);
+    expect(emergencySelectMock).toHaveBeenCalledTimes(1);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Audit ip_address propagation (issue #907)
 // ---------------------------------------------------------------------------

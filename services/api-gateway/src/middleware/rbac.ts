@@ -194,6 +194,46 @@ export async function broadcastCareTeamInvalidation(
   }
 }
 
+type InvalidationPublisher = Parameters<typeof broadcastCareTeamInvalidation>[0];
+
+let publisherPromise: Promise<InvalidationPublisher | null> | undefined;
+
+async function getInvalidationPublisher(): Promise<InvalidationPublisher | null> {
+  publisherPromise ??= (async () => {
+    try {
+      const { default: Redis } = await import("ioredis");
+      const { getRedisConnection } = await import("@carebridge/redis-config");
+      const client = new Redis(getRedisConnection());
+      client.on("error", () => undefined);
+      return client as unknown as InvalidationPublisher;
+    } catch {
+      return null;
+    }
+  })();
+  return publisherPromise;
+}
+
+/**
+ * Invalidate the care-team cache entry for (userId, patientId) on this
+ * replica and publish the invalidation so every other replica drops it too.
+ * Call after any change to a user's care-team assignment or emergency grant.
+ * Never throws: a publish problem leaves other replicas on the short TTL.
+ */
+export async function invalidateCareTeamCache(
+  userId: string,
+  patientId: string,
+): Promise<void> {
+  invalidateCareTeamCacheEntry(userId, patientId);
+  try {
+    const publisher = await getInvalidationPublisher();
+    if (publisher) {
+      await broadcastCareTeamInvalidation(publisher, userId, patientId);
+    }
+  } catch {
+    // Local entry is already cleared; other replicas fall back to the TTL.
+  }
+}
+
 /* ------------------------------------------------------------------ */
 
 /**
@@ -210,9 +250,12 @@ function getUser(request: FastifyRequest): User | undefined {
  * id only — it does not look at the user's role. Callers go through
  * `checkPatientAccess` in ./patient-access.ts, which consults it for
  * clinical roles alone.
- * Uses a short-lived in-memory cache (60 s TTL)
- * so repeated RBAC checks within the same request window avoid extra
- * round-trips to the database.
+ * Assignment-derived answers and "no access" answers use a short-lived
+ * in-memory cache (`CACHE_TTL_MS`) so repeated checks within the same
+ * request window avoid extra round-trips to the database. An answer that
+ * comes from an emergency-access grant is never cached: every use re-reads
+ * the grant, so a revoked or expired grant stops working immediately and
+ * every use writes its own `emergency_access_used` audit row.
  */
 export async function assertCareTeamAccess(
   userId: string,
@@ -289,7 +332,7 @@ export async function assertCareTeamAccess(
         });
       });
 
-    setCache(key, true);
+    // Deliberately not cached — see the function doc.
     return true;
   }
 

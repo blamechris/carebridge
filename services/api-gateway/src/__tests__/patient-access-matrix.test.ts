@@ -18,8 +18,10 @@
  * the cell. What a procedure does after access is granted is covered by the
  * per-router tests.
  *
- * Routers keyed by something other than a patient (messaging by
- * conversation, notifications by recipient, family access by relationship,
+ * Messaging procedures keyed by a conversation or message id are listed
+ * here: they resolve the conversation's patient and apply the messaging
+ * rule on top of the participant row. Routers keyed by something other than
+ * a patient (notifications by recipient, family access by relationship,
  * auth) are not part of this matrix; their own tests cover them.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
@@ -40,6 +42,8 @@ const state = vi.hoisted(() => ({
   relationship: null as { id: string; access_scopes: string[] | null } | null,
   /** Status of the resource row every lookup resolves to. */
   resourceStatus: "draft",
+  /** Whether the caller holds a conversation participant row. */
+  participant: true,
   /** Whether a lookup in the patients table finds a row. */
   patientExists: true,
   /** True while the schedule listing runs; it reads assignments through a stub. */
@@ -79,6 +83,7 @@ vi.mock("@carebridge/db-schema", () => {
     if (tableName === "familyRelationships") {
       return state.relationship ? [state.relationship] : [];
     }
+    if (tableName === "conversationParticipants" && !state.participant) return [];
     if (tableName === "patients" && !state.patientExists) return [];
     return [{ ...resourceRow, status: state.resourceStatus }];
   }
@@ -142,8 +147,22 @@ vi.mock("@carebridge/db-schema", () => {
     providerSchedules: table("providerSchedules"),
     scheduleBlocks: table("scheduleBlocks"),
     emergencyAccess: table("emergencyAccess"),
+    conversations: table("conversations"),
+    conversationParticipants: table("conversationParticipants"),
+    messages: table("messages"),
   };
 });
+
+vi.mock("@carebridge/redis-config", () => ({
+  getRedisConnection: () => ({}),
+  CLINICAL_EVENTS_JOB_OPTIONS: {},
+}));
+
+vi.mock("bullmq", () => ({
+  Queue: class {
+    add = vi.fn(async () => undefined);
+  },
+}));
 
 vi.mock("drizzle-orm", () => {
   const op =
@@ -199,6 +218,7 @@ vi.mock("../middleware/rbac.js", () => ({
   ),
   assertPermission: vi.fn(),
   invalidateCareTeamCacheEntry: vi.fn(),
+  invalidateCareTeamCache: vi.fn(async () => undefined),
 }));
 
 vi.mock("@carebridge/patient-records", () => ({
@@ -357,6 +377,7 @@ import { fhirRbacRouter } from "../routers/fhir.js";
 import { careTeamRbacRouter } from "../routers/care-team.js";
 import { epicSyncRbacRouter } from "../routers/epic-sync.js";
 import { emergencyAccessRbacRouter } from "../routers/emergency-access.js";
+import { messagingRbacRouter } from "../routers/messaging.js";
 import type { Context } from "../context.js";
 import {
   vitalRepo,
@@ -377,6 +398,7 @@ const ROUTERS = {
   careTeam: careTeamRbacRouter,
   epicSync: epicSyncRbacRouter,
   emergencyAccess: emergencyAccessRbacRouter,
+  messaging: messagingRbacRouter,
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -389,6 +411,8 @@ interface Actor {
   patientId?: string;
   onCareTeam: boolean;
   scopes?: ScopeToken[] | null; // caregiver: undefined = no relationship
+  /** Holds a conversation participant row (default true). */
+  participant?: boolean;
 }
 
 const ACTORS = {
@@ -399,11 +423,21 @@ const ACTORS = {
   nurseOnTeam: { role: "nurse", onCareTeam: true },
   nurseOffTeam: { role: "nurse", onCareTeam: false },
   patientSelf: { role: "patient", patientId: PATIENT, onCareTeam: false },
-  patientOther: { role: "patient", patientId: OTHER_PATIENT, onCareTeam: false },
+  patientOther: {
+    role: "patient",
+    patientId: OTHER_PATIENT,
+    onCareTeam: false,
+    participant: false,
+  },
   // A patient / caregiver account for which the care-team lookup would
   // answer yes (for example a stray grant row). The answer is not theirs
   // to use.
-  patientOtherWithGrant: { role: "patient", patientId: OTHER_PATIENT, onCareTeam: true },
+  patientOtherWithGrant: {
+    role: "patient",
+    patientId: OTHER_PATIENT,
+    onCareTeam: true,
+    participant: false,
+  },
   caregiverAllScopes: { role: "family_caregiver", onCareTeam: false, scopes: ["view_and_message"] },
   caregiverDefaultScopes: { role: "family_caregiver", onCareTeam: false, scopes: null },
   caregiverLabsOnly: { role: "family_caregiver", onCareTeam: false, scopes: ["view_labs"] },
@@ -415,6 +449,7 @@ const ACTORS = {
     patientId: PATIENT,
     onCareTeam: true,
     scopes: ["view_and_message"],
+    participant: false,
   },
 } satisfies Record<string, Actor>;
 
@@ -476,6 +511,11 @@ const ADMITTED = {
   prescriberWrite: ["admin", ...PRESCRIBERS_ON_TEAM],
   // Managing the patient's appointments.
   appointments: ["admin", ...TEAM, "patientSelf", "caregiverAllScopes"],
+  // Messages in a conversation: participants who still reach the patient;
+  // caregivers read with view_and_message.
+  messagingRead: ["admin", ...TEAM, "patientSelf", "caregiverAllScopes"],
+  // Posting in a conversation: caregivers never post.
+  messagingWrite: ["admin", ...TEAM, "patientSelf"],
   // First-person symptom journal.
   selfReport: ["admin", ...TEAM, "patientSelf"],
   // No patient yet / grant request: role alone decides.
@@ -631,6 +671,15 @@ const MATRIX: Record<string, { rule: Rule; input: unknown; settlesWith?: string 
   "emergencyAccess.check": { rule: "anyone", input: byPatientId },
   "emergencyAccess.listAll": { rule: "adminOnly", input: {} },
 
+  // messaging
+  "messaging.getConversation": { rule: "messagingRead", input: { conversationId: RESOURCE } },
+  "messaging.listMessages": { rule: "messagingRead", input: { conversationId: RESOURCE } },
+  "messaging.markRead": { rule: "messagingRead", input: { messageId: RESOURCE } },
+  "messaging.sendMessage": {
+    rule: "messagingWrite",
+    input: { conversationId: RESOURCE, body: "hello" },
+  },
+
   // scheduling: a provider's own weekly schedule
   "scheduling.schedule.setProviderSchedule": {
     rule: "clinicalRole",
@@ -648,6 +697,9 @@ const NOT_PATIENT_SCOPED = new Set([
   "scheduling.appointments.listByProvider", // the caller's own schedule; covered below
   "scheduling.schedule.availability",
   "emergencyAccess.revoke", // admin permission; covered by the rbac tests
+  "messaging.listRecipients", // the patient's own roster; covered by the messaging tests
+  "messaging.createConversation", // checks its participants; covered by the messaging tests
+  "messaging.listConversations", // the caller's own threads; covered below
 ]);
 
 // ---------------------------------------------------------------------------
@@ -674,6 +726,7 @@ async function outcome(
   state.onCareTeam = a.onCareTeam;
   state.relationship =
     a.scopes !== undefined ? { id: "rel-1", access_scopes: a.scopes } : null;
+  state.participant = a.participant ?? true;
   try {
     await call(path, actor, input);
     return "admitted";
@@ -1031,6 +1084,45 @@ describe("patients.list for a caregiver", () => {
   it("is empty for a role the rule does not know", async () => {
     expect(await listAs("unknownRole")).toEqual([]);
   });
+});
+
+describe("messaging.listConversations follows current access", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    state.resourceStatus = "draft";
+    state.patientExists = true;
+  });
+
+  async function listAs(actor: ActorName): Promise<unknown[]> {
+    const a: Actor = ACTORS[actor];
+    state.onCareTeam = a.onCareTeam;
+    state.participant = a.participant ?? true;
+    state.relationship =
+      a.scopes !== undefined ? { id: "rel-1", access_scopes: a.scopes } : null;
+    return (await call("messaging.listConversations", actor, undefined)) as unknown[];
+  }
+
+  for (const actor of ["physicianOnTeam", "nurseOnTeam", "patientSelf", "admin"] as ActorName[]) {
+    it(`lists the thread for ${actor}`, async () => {
+      expect(await listAs(actor)).toHaveLength(1);
+    });
+  }
+
+  for (const actor of ["physicianOffTeam", "nurseOffTeam"] as ActorName[]) {
+    it(`leaves the thread out for ${actor}, who is a participant but not on the team`, async () => {
+      expect(await listAs(actor)).toEqual([]);
+    });
+  }
+
+  it("lists the thread for a caregiver with view_and_message", async () => {
+    expect(await listAs("caregiverAllScopes")).toHaveLength(1);
+  });
+
+  for (const actor of ["caregiverLabsOnly", "caregiverUnlinked"] as ActorName[]) {
+    it(`is empty for ${actor}`, async () => {
+      expect(await listAs(actor)).toEqual([]);
+    });
+  }
 });
 
 describe("emergencyAccess", () => {
