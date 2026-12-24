@@ -6,6 +6,7 @@ import { eq } from "drizzle-orm";
 import crypto from "node:crypto";
 import { verifyJWT, JWTError } from "@carebridge/auth";
 import { recordAuditWriteFailure } from "./audit-failure.js";
+import { isDevAuthEnabled, sessionExpiredReason } from "./session-validity.js";
 
 /** Hardcoded dev users for local development without a seeded database. */
 const DEV_USERS: Record<string, User> = {
@@ -40,10 +41,6 @@ const DEV_USERS: Record<string, User> = {
     updated_at: "2025-01-01T00:00:00.000Z",
   },
 };
-
-const isDevAuthEnabled =
-  process.env.NODE_ENV !== "production" &&
-  process.env.CAREBRIDGE_DEV_AUTH === "true";
 
 /**
  * Fastify preHandler hook that resolves the current user from either:
@@ -125,18 +122,9 @@ export async function authMiddleware(
 
   const session = sessionRows[0]!;
 
-  // Check idle-timeout expiration.
-  if (new Date(session.expires_at) < new Date()) {
-    // Clean up the expired session from the database.
-    await db.delete(sessions).where(eq(sessions.id, resolvedSessionId));
-    return;
-  }
-
-  // Absolute session expiry: force re-authentication after 12 hours
-  // regardless of activity (HIPAA best practice for clinical environments).
-  const ABSOLUTE_SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
-  const sessionAge = Date.now() - new Date(session.created_at).getTime();
-  if (sessionAge > ABSOLUTE_SESSION_TTL_MS) {
+  // Idle-timeout expiry and the 12-hour absolute limit (force
+  // re-authentication regardless of activity).
+  if (sessionExpiredReason(session) !== null) {
     await db.delete(sessions).where(eq(sessions.id, resolvedSessionId));
     return;
   }

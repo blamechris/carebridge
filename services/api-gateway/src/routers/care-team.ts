@@ -25,6 +25,7 @@ import { and, eq, isNull } from "drizzle-orm";
 import crypto from "node:crypto";
 import type { Context } from "../context.js";
 import { PatientAccess, enforcePatientAccess } from "../middleware/patient-access.js";
+import { invalidateCareTeamCache } from "../middleware/rbac.js";
 
 const t = initTRPC.context<Context>().create();
 
@@ -183,6 +184,10 @@ export const careTeamRbacRouter = t.router({
         );
       });
 
+      if (assignmentId !== undefined) {
+        await invalidateCareTeamCache(input.provider_id, input.patient_id);
+      }
+
       return memberRow;
     }),
 
@@ -224,11 +229,57 @@ export const careTeamRbacRouter = t.router({
       }
 
       const now = new Date().toISOString();
+      let endedAssignments = 0;
+      let claimed = false;
       await db.transaction(async (tx) => {
-        await tx
+        // Claim the removal atomically: only the request that flips the row
+        // from active to inactive goes on to end the assignments.
+        const [claim] = await tx
           .update(careTeamMembers)
           .set({ is_active: false, ended_at: now })
-          .where(eq(careTeamMembers.id, input.member_id));
+          .where(
+            and(
+              eq(careTeamMembers.id, input.member_id),
+              eq(careTeamMembers.is_active, true),
+            ),
+          )
+          .returning({ id: careTeamMembers.id });
+        if (!claim) return;
+        claimed = true;
+
+        // Leaving the team ends record access for the same provider and
+        // patient, so the matching active assignments end with the roster row.
+        const endedRows = await tx
+          .update(careTeamAssignments)
+          .set({ removed_at: now })
+          .where(
+            and(
+              eq(careTeamAssignments.user_id, existing.provider_id as string),
+              eq(careTeamAssignments.patient_id, existing.patient_id as string),
+              isNull(careTeamAssignments.removed_at),
+            ),
+          )
+          .returning({
+            id: careTeamAssignments.id,
+            role: careTeamAssignments.role,
+          });
+        endedAssignments = endedRows.length;
+        for (const assignment of endedRows) {
+          await tx.insert(auditLog).values(
+            buildAuditRow({
+              actor_user_id: ctx.user.id,
+              action: "care_team_revoke_assignment",
+              resource_type: "care_team_assignment",
+              resource_id: assignment.id as string,
+              patient_id: existing.patient_id as string,
+              target_user_id: existing.provider_id as string,
+              old_value: { role: assignment.role, removed_at: null },
+              new_value: { removed_at: now },
+              procedure_name: "careTeam.removeMember",
+              client_ip: ctx.clientIp,
+            }),
+          );
+        }
 
         await tx.insert(auditLog).values(
           buildAuditRow({
@@ -250,7 +301,22 @@ export const careTeamRbacRouter = t.router({
         );
       });
 
-      return { removed: true, member_id: input.member_id };
+      // Another request already removed this member: same answer as for an
+      // already-inactive member, nothing further to end.
+      if (!claimed) {
+        return { removed: true, member_id: input.member_id };
+      }
+
+      await invalidateCareTeamCache(
+        existing.provider_id as string,
+        existing.patient_id as string,
+      );
+
+      return {
+        removed: true,
+        member_id: input.member_id,
+        ended_assignments: endedAssignments,
+      };
     }),
 
   // Change role (and optionally specialty) for an existing care-team member.
@@ -371,6 +437,8 @@ export const careTeamRbacRouter = t.router({
           );
         });
 
+        await invalidateCareTeamCache(input.user_id, input.patient_id);
+
         return assignmentRow;
       }),
 
@@ -429,6 +497,11 @@ export const careTeamRbacRouter = t.router({
             }),
           );
         });
+
+        await invalidateCareTeamCache(
+          existing.user_id as string,
+          existing.patient_id as string,
+        );
 
         return { revoked: true, assignment_id: input.assignment_id };
       }),

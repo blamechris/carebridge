@@ -21,10 +21,21 @@
 import { z } from "zod";
 import { TRPCError, initTRPC } from "@trpc/server";
 import { getDb } from "@carebridge/db-schema";
-import { notifications, notificationPreferences } from "@carebridge/db-schema";
-import { eq, and, desc } from "drizzle-orm";
+import {
+  notifications,
+  notificationPreferences,
+  clinicalFlags,
+  users,
+} from "@carebridge/db-schema";
+import { eq, and, desc, inArray } from "drizzle-orm";
 import crypto from "node:crypto";
+import type { UserRole } from "@carebridge/shared-types";
 import type { Context } from "../context.js";
+import {
+  PatientAccess,
+  filterReachablePatientIds,
+  isClinicalRole,
+} from "../middleware/patient-access.js";
 
 const t = initTRPC.context<Context>().create();
 
@@ -40,6 +51,73 @@ const isAuthenticated = t.middleware(({ ctx, next }) => {
 
 const protectedProcedure = t.procedure.use(isAuthenticated);
 
+type Recipient = { id: string; role: UserRole; patient_id?: string | null };
+
+/**
+ * Notifications about a clinical flag follow the recipient's current
+ * care-team access. When a clinical-role recipient can no longer reach the
+ * flag's patient, the row is returned in reduced form: only its PHI-free
+ * summary remains, with no body or link. Every other field is unchanged so
+ * read/unread counts stay stable.
+ */
+async function applyCareTeamScope<
+  R extends {
+    title: string;
+    body: string | null;
+    link: string | null;
+    summary_safe: string | null;
+    related_flag_id: string | null;
+  },
+>(rows: R[], recipient: Recipient | null, clientIp?: string | null): Promise<R[]> {
+  // A recipient whose account cannot be found reaches nothing: every
+  // flag-linked row is returned in reduced form.
+  if (recipient === null) {
+    return rows.map((row) =>
+      row.related_flag_id
+        ? { ...row, title: row.summary_safe ?? "Notification", body: null, link: null }
+        : row,
+    );
+  }
+  if (!isClinicalRole(recipient.role)) return rows;
+  const flagIds = [
+    ...new Set(
+      rows.map((r) => r.related_flag_id).filter((id): id is string => !!id),
+    ),
+  ];
+  if (flagIds.length === 0) return rows;
+
+  const db = getDb();
+  const flagRows = await db
+    .select({ id: clinicalFlags.id, patient_id: clinicalFlags.patient_id })
+    .from(clinicalFlags)
+    .where(inArray(clinicalFlags.id, flagIds));
+  const patientByFlag = new Map<string, string>(
+    flagRows.map((f) => [f.id as string, f.patient_id as string]),
+  );
+
+  const patientIds = [...new Set(patientByFlag.values())];
+  const accessible = new Set(
+    await filterReachablePatientIds(
+      recipient,
+      patientIds,
+      PatientAccess.careTeamRead,
+      clientIp,
+    ),
+  );
+
+  return rows.map((row) => {
+    if (!row.related_flag_id) return row;
+    const patientId = patientByFlag.get(row.related_flag_id);
+    if (patientId && accessible.has(patientId)) return row;
+    return {
+      ...row,
+      title: row.summary_safe ?? "Notification",
+      body: null,
+      link: null,
+    };
+  });
+}
+
 export const notificationsRbacRouter = t.router({
   /**
    * Read the authenticated user's notifications. userId is derived from
@@ -54,12 +132,13 @@ export const notificationsRbacRouter = t.router({
       if (input?.unreadOnly) {
         conditions.push(eq(notifications.is_read, false));
       }
-      return db
+      const rows = await db
         .select()
         .from(notifications)
         .where(and(...conditions))
         .orderBy(desc(notifications.created_at))
         .limit(50);
+      return applyCareTeamScope(rows, ctx.user, ctx.clientIp);
     }),
 
   /**
@@ -83,12 +162,24 @@ export const notificationsRbacRouter = t.router({
       if (input.unreadOnly) {
         conditions.push(eq(notifications.is_read, false));
       }
-      return db
+      const rows = await db
         .select()
         .from(notifications)
         .where(and(...conditions))
         .orderBy(desc(notifications.created_at))
         .limit(50);
+
+      // Reduce according to the RECIPIENT's role and access, not the caller's.
+      let recipient: Recipient | null = ctx.user;
+      if (input.userId !== ctx.user.id) {
+        const [row] = await db
+          .select({ id: users.id, role: users.role, patient_id: users.patient_id })
+          .from(users)
+          .where(eq(users.id, input.userId))
+          .limit(1);
+        recipient = (row as Recipient | undefined) ?? null;
+      }
+      return applyCareTeamScope(rows, recipient, ctx.clientIp);
     }),
 
   /**
