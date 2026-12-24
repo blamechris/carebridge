@@ -13,6 +13,15 @@ interface SessionRow {
   refresh_token?: string | null;
 }
 
+const SESSIONS_TABLE = vi.hoisted(() => ({
+  id: "sessions.id",
+  user_id: "sessions.user_id",
+  refresh_token: "sessions.refresh_token",
+  expires_at: "sessions.expires_at",
+  created_at: "sessions.created_at",
+  last_active_at: "sessions.last_active_at",
+}));
+
 const sessionsStore: SessionRow[] = [];
 const usersStore: Array<{
   id: string;
@@ -45,18 +54,46 @@ function selectBuilder(rows: unknown[]) {
   return chain;
 }
 
+// Evaluate the drizzle-orm mock predicates against an in-memory row.
+type Pred = {
+  op?: string;
+  col?: unknown;
+  val?: unknown;
+  args?: Pred[];
+  values?: unknown[];
+} | null;
+
+function matches(pred: Pred, row: Record<string, unknown>): boolean {
+  if (!pred) return true;
+  switch (pred.op) {
+    case "eq":
+      return row[String(pred.col).split(".")[1]!] === pred.val;
+    case "and":
+      return (pred.args ?? []).every((a) => matches(a, row));
+    case "inArray":
+      return (pred.values ?? []).includes(row[String(pred.col).split(".")[1]!]);
+    default:
+      return true;
+  }
+}
+
 const mockDb = {
   select: vi.fn((_shape?: unknown) => {
     const holder: Record<string, unknown> = {};
     holder.from = vi.fn((table: unknown) => {
-      const rows =
-        table === "SESSIONS_TABLE"
+      let rows: unknown[] =
+        table === SESSIONS_TABLE
           ? [...sessionsStore]
           : table === "USERS_TABLE"
             ? [...usersStore]
             : [];
       const nested: Record<string, unknown> = {};
-      nested.where = vi.fn(() => nested);
+      nested.where = vi.fn((pred: Pred) => {
+        if (table === SESSIONS_TABLE) {
+          rows = (rows as Record<string, unknown>[]).filter((r) => matches(pred, r));
+        }
+        return nested;
+      });
       nested.orderBy = vi.fn(() => nested);
       nested.limit = vi.fn(() => Promise.resolve(rows));
       (nested as unknown as { then: unknown }).then = (
@@ -70,18 +107,23 @@ const mockDb = {
     values: vi.fn((values: Record<string, unknown>) => {
       if (table === "AUDIT_LOG_TABLE") {
         insertedAuditEntries.push(values);
-      } else if (table === "SESSIONS_TABLE") {
+      } else if (table === SESSIONS_TABLE) {
         sessionsStore.push(values as unknown as SessionRow);
       }
       return Promise.resolve();
     }),
   })),
-  delete: vi.fn((_table: unknown) => ({
+  delete: vi.fn((table: unknown) => ({
     where: vi.fn((_pred: unknown) => {
       lastDeletePredicate = _pred;
-      // For changePassword, delete is called on sessions.
-      // Track deletions but don't clear the store (tests check toDelete count via audit).
-      const removed = sessionsStore.splice(0, sessionsStore.length);
+      const removed: SessionRow[] = [];
+      if (table === SESSIONS_TABLE) {
+        for (let i = sessionsStore.length - 1; i >= 0; i--) {
+          if (matches(_pred, sessionsStore[i] as unknown as Record<string, unknown>)) {
+            removed.unshift(...sessionsStore.splice(i, 1));
+          }
+        }
+      }
       removed.forEach((r) => deletedSessionIds.push(r.id));
       const obj = {
         returning: vi.fn(() =>
@@ -109,7 +151,7 @@ const mockDb = {
 vi.mock("@carebridge/db-schema", () => ({
   getDb: () => mockDb,
   users: "USERS_TABLE",
-  sessions: "SESSIONS_TABLE",
+  sessions: SESSIONS_TABLE,
   auditLog: "AUDIT_LOG_TABLE",
 }));
 
@@ -309,5 +351,28 @@ describe("auth.changePassword", () => {
       op: "inArray",
       values: ["other-session-1", "other-session-2"],
     });
+    expect(sessionsStore.map((r) => r.id)).toEqual(["current-session"]);
+  });
+
+  it("leaves other users' sessions untouched on password change", async () => {
+    const future = new Date(Date.now() + 3_600_000).toISOString();
+    const created = new Date().toISOString();
+    usersStore.push(makeUser("user-1"));
+    sessionsStore.push(
+      { id: "current-session", user_id: "user-1", expires_at: future, created_at: created },
+      { id: "own-other", user_id: "user-1", expires_at: future, created_at: created },
+      { id: "foreign-session", user_id: "user-2", expires_at: future, created_at: created },
+    );
+
+    const caller = authRouter.createCaller(makeCtx("user-1", "current-session"));
+    await caller.changePassword({
+      currentPassword: "password123",
+      newPassword: "newSecurePass1",
+    });
+
+    expect(sessionsStore.map((r) => r.id).sort()).toEqual([
+      "current-session",
+      "foreign-session",
+    ]);
   });
 });

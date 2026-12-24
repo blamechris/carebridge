@@ -14,6 +14,15 @@ interface SessionRow {
   refresh_token?: string | null;
 }
 
+const SESSIONS_TABLE = vi.hoisted(() => ({
+  id: "sessions.id",
+  user_id: "sessions.user_id",
+  refresh_token: "sessions.refresh_token",
+  expires_at: "sessions.expires_at",
+  created_at: "sessions.created_at",
+  last_active_at: "sessions.last_active_at",
+}));
+
 const sessionsStore: SessionRow[] = [];
 const usersStore: Array<{
   id: string;
@@ -49,6 +58,29 @@ function selectBuilder(rows: unknown[]) {
 let lastPredicate: unknown = null;
 let lastDeletePredicate: unknown = null;
 
+// Evaluate the drizzle-orm mock predicates against an in-memory row.
+type Pred = {
+  op?: string;
+  col?: unknown;
+  val?: unknown;
+  args?: Pred[];
+  values?: unknown[];
+} | null;
+
+function matches(pred: Pred, row: Record<string, unknown>): boolean {
+  if (!pred) return true;
+  switch (pred.op) {
+    case "eq":
+      return row[String(pred.col).split(".")[1]!] === pred.val;
+    case "and":
+      return (pred.args ?? []).every((a) => matches(a, row));
+    case "inArray":
+      return (pred.values ?? []).includes(row[String(pred.col).split(".")[1]!]);
+    default:
+      return true;
+  }
+}
+
 const mockDb = {
   select: vi.fn((_shape?: unknown) => {
     // Decide which table is being queried by inspecting the next .from() call.
@@ -56,7 +88,7 @@ const mockDb = {
     const holder: Record<string, unknown> = {};
     holder.from = vi.fn((table: unknown) => {
       const rows =
-        table === "SESSIONS_TABLE"
+        table === SESSIONS_TABLE
           ? [...sessionsStore]
           : table === "USERS_TABLE"
             ? [...usersStore]
@@ -82,7 +114,7 @@ const mockDb = {
     values: vi.fn((values: Record<string, unknown>) => {
       if (table === "AUDIT_LOG_TABLE") {
         insertedAuditEntries.push(values);
-      } else if (table === "SESSIONS_TABLE") {
+      } else if (table === SESSIONS_TABLE) {
         sessionsStore.push(values as unknown as SessionRow);
       }
       // Support .catch() — return a promise
@@ -90,18 +122,22 @@ const mockDb = {
       return p;
     }),
   })),
-  delete: vi.fn((_table: unknown) => ({
+  delete: vi.fn((table: unknown) => ({
     where: vi.fn((_pred: unknown) => {
       lastDeletePredicate = _pred;
-      // Clear matching sessions: tests use seeds where all rows are "matching"
-      // for the delete call. We remove everything from sessionsStore.
-      const removed = sessionsStore.splice(0, sessionsStore.length);
+      const removed: SessionRow[] = [];
+      if (table === SESSIONS_TABLE) {
+        for (let i = sessionsStore.length - 1; i >= 0; i--) {
+          if (matches(_pred, sessionsStore[i] as unknown as Record<string, unknown>)) {
+            removed.unshift(...sessionsStore.splice(i, 1));
+          }
+        }
+      }
       const obj = {
         returning: vi.fn(() =>
           Promise.resolve(removed.map((r) => ({ id: r.id }))),
         ),
       };
-      // Also callable as a promise directly
       (obj as unknown as { then: unknown }).then = (
         resolve: (v: unknown) => unknown,
       ) => Promise.resolve().then(resolve);
@@ -118,7 +154,7 @@ const mockDb = {
 vi.mock("@carebridge/db-schema", () => ({
   getDb: () => mockDb,
   users: "USERS_TABLE",
-  sessions: "SESSIONS_TABLE",
+  sessions: SESSIONS_TABLE,
   auditLog: "AUDIT_LOG_TABLE",
 }));
 
@@ -245,23 +281,27 @@ describe("session lifecycle audit events", () => {
 
     it("deletes the session row matching ctx.sessionId and the caller's user id", async () => {
       const rowId = "11111111-1111-4111-8111-111111111111";
+      const future = new Date(Date.now() + 3_600_000).toISOString();
+      const created = new Date().toISOString();
       usersStore.push(makeUser("user-1"));
-      sessionsStore.push({
-        id: rowId,
-        user_id: "user-1",
-        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
-        created_at: new Date().toISOString(),
-      });
+      sessionsStore.push(
+        { id: rowId, user_id: "user-1", expires_at: future, created_at: created },
+        { id: "same-user-other", user_id: "user-1", expires_at: future, created_at: created },
+        { id: "other-user-sess", user_id: "user-2", expires_at: future, created_at: created },
+      );
 
       const caller = authRouter.createCaller(makeCtx("user-1", rowId));
       await caller.logout();
 
-      expect(sessionsStore).toHaveLength(0);
+      expect(sessionsStore.map((r) => r.id).sort()).toEqual([
+        "other-user-sess",
+        "same-user-other",
+      ]);
       expect(lastDeletePredicate).toMatchObject({
         op: "and",
         args: [
-          { op: "eq", val: rowId },
-          { op: "eq", val: "user-1" },
+          { op: "eq", col: "sessions.id", val: rowId },
+          { op: "eq", col: "sessions.user_id", val: "user-1" },
         ],
       });
       const entry = insertedAuditEntries.find((e) => e.action === "session_logout")!;
@@ -313,6 +353,62 @@ describe("session lifecycle audit events", () => {
       const details = JSON.parse(entry.details as string);
       expect(details.old_session_id).toBe("old-sess");
       expect(details.new_session_id).toBeDefined();
+    });
+  });
+
+  describe("auth.refreshSession rotation", () => {
+    it("issues a new session and consumes the old row", async () => {
+      usersStore.push(makeUser("user-1"));
+      sessionsStore.push({
+        id: "old-sess",
+        user_id: "user-1",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        created_at: new Date().toISOString(),
+        refresh_token: "will-match",
+      });
+
+      const caller = authRouter.createCaller(makeCtx(null, null));
+      const result = await caller.refreshSession({ refresh_token: "any-raw-token" });
+
+      expect(result.user.id).toBe("user-1");
+      expect(sessionsStore).toHaveLength(1);
+      expect(sessionsStore[0]!.id).not.toBe("old-sess");
+    });
+
+    it("rejects with UNAUTHORIZED and inserts nothing when the old row is already gone", async () => {
+      usersStore.push(makeUser("user-1"));
+      sessionsStore.push({
+        id: "old-sess",
+        user_id: "user-1",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        created_at: new Date().toISOString(),
+        refresh_token: "will-match",
+      });
+      // The row is removed between the lookup and the rotation delete.
+      const realWhere = mockDb.select.getMockImplementation()!;
+      mockDb.select.mockImplementationOnce((shape?: unknown) => {
+        const holder = realWhere(shape) as { from: (t: unknown) => unknown };
+        const rowsSnapshot = [...sessionsStore];
+        sessionsStore.length = 0;
+        return {
+          from: (t: unknown) => {
+            const nested = holder.from(t) as Record<string, unknown>;
+            if (t === SESSIONS_TABLE) {
+              nested.limit = vi.fn(() => Promise.resolve(rowsSnapshot));
+            }
+            return nested;
+          },
+        };
+      });
+
+      const caller = authRouter.createCaller(makeCtx(null, null));
+      await expect(
+        caller.refreshSession({ refresh_token: "any-raw-token" }),
+      ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+
+      expect(sessionsStore).toHaveLength(0);
+      expect(mockDb.insert).not.toHaveBeenCalled();
+      expect(insertedAuditEntries).toHaveLength(0);
     });
   });
 

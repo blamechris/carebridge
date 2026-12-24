@@ -543,8 +543,16 @@ export const authRouter = t.router({
 
       const row = userRows[0]!;
 
-      // Rotate: delete old session and issue a new one (single-use refresh token).
-      await db.delete(sessions).where(eq(sessions.id, session.id));
+      // Rotate: the old row is consumed with a returning delete. If it is
+      // already gone (it was logged out or rotated by another request in the
+      // meantime), no new session is issued.
+      const consumed = await db
+        .delete(sessions)
+        .where(eq(sessions.id, session.id))
+        .returning({ id: sessions.id });
+      if (consumed.length === 0) {
+        throw new TRPCError({ code: "UNAUTHORIZED", message: "Invalid refresh token." });
+      }
 
       await enforceSessionLimit(db, row.id);
 
