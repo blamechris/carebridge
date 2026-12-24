@@ -11,9 +11,16 @@
  * fails when a procedure is neither in the matrix nor in the short list of
  * procedures that take no patient.
  *
- * "Admitted" means the call was not rejected with FORBIDDEN or
- * UNAUTHORIZED — the access rule let it through. What the procedure does
- * afterwards is covered by the per-router tests.
+ * "Admitted" means the call resolved — the access rule let it through and
+ * the procedure ran against the stubbed services. Two booking procedures
+ * instead end in the CONFLICT their own overlap check raises against the
+ * stub rows; that is named per entry (`settlesWith`). Any other error fails
+ * the cell. What a procedure does after access is granted is covered by the
+ * per-router tests.
+ *
+ * Routers keyed by something other than a patient (messaging by
+ * conversation, notifications by recipient, family access by relationship,
+ * auth) are not part of this matrix; their own tests cover them.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { User, UserRole, ScopeToken } from "@carebridge/shared-types";
@@ -147,6 +154,7 @@ vi.mock("drizzle-orm", () => {
 vi.mock("../middleware/rbac.js", () => ({
   assertCareTeamAccess: vi.fn(async () => state.onCareTeam),
   assertPermission: vi.fn(),
+  invalidateCareTeamCacheEntry: vi.fn(),
 }));
 
 vi.mock("@carebridge/patient-records", () => ({
@@ -356,6 +364,13 @@ const ACTORS = {
   caregiverDefaultScopes: { role: "family_caregiver", onCareTeam: false, scopes: null },
   caregiverUnlinked: { role: "family_caregiver", onCareTeam: false },
   caregiverUnlinkedWithGrant: { role: "family_caregiver", onCareTeam: true },
+  // A role the rule does not know, for which every lookup would answer yes.
+  unknownRole: {
+    role: "auditor" as UserRole,
+    patientId: PATIENT,
+    onCareTeam: true,
+    scopes: ["view_and_message"],
+  },
 } satisfies Record<string, Actor>;
 
 type ActorName = keyof typeof ACTORS;
@@ -435,7 +450,7 @@ const byPatientId = { patientId: PATIENT };
 const byPatient_id = { patient_id: PATIENT };
 const byId = { id: RESOURCE };
 
-const MATRIX: Record<string, { rule: Rule; input: unknown }> = {
+const MATRIX: Record<string, { rule: Rule; input: unknown; settlesWith?: string }> = {
   // patients
   "patients.create": { rule: "clinicalRole", input: { name: "New Patient" } },
   "patients.update": { rule: "clinicalWrite", input: { id: PATIENT, name: "Renamed" } },
@@ -509,6 +524,7 @@ const MATRIX: Record<string, { rule: Rule; input: unknown }> = {
   "scheduling.appointments.listByPatient": { rule: "read:view_appointments", input: byPatientId },
   "scheduling.appointments.create": {
     rule: "appointments",
+    settlesWith: "CONFLICT",
     input: {
       patientId: PATIENT,
       providerId: RESOURCE,
@@ -597,20 +613,24 @@ async function call(path: string, actor: ActorName, input: unknown): Promise<unk
   return (target as (i: unknown) => Promise<unknown>)(input);
 }
 
-async function outcome(path: string, actor: ActorName, input: unknown): Promise<"admitted" | "refused"> {
+async function outcome(
+  path: string,
+  actor: ActorName,
+  input: unknown,
+  settlesWith?: string,
+): Promise<string> {
   const a: Actor = ACTORS[actor];
   state.onCareTeam = a.onCareTeam;
   state.relationship =
-    a.role === "family_caregiver" && a.scopes !== undefined
-      ? { id: "rel-1", access_scopes: a.scopes }
-      : null;
+    a.scopes !== undefined ? { id: "rel-1", access_scopes: a.scopes } : null;
   try {
     await call(path, actor, input);
     return "admitted";
   } catch (err) {
     const code = (err as { code?: string }).code;
     if (code === "FORBIDDEN" || code === "UNAUTHORIZED") return "refused";
-    return "admitted";
+    if (settlesWith !== undefined && code === settlesWith) return "admitted";
+    return `error: ${code ?? ""} ${(err as Error).message}`;
   }
 }
 
@@ -624,13 +644,13 @@ describe("patient access: role by procedure", () => {
     state.resourceStatus = "draft";
   });
 
-  for (const [path, { rule, input }] of Object.entries(MATRIX)) {
+  for (const [path, { rule, input, settlesWith }] of Object.entries(MATRIX)) {
     describe(`${path} (${rule})`, () => {
       const admitted = new Set<ActorName>(ADMITTED[rule] as ActorName[]);
       for (const actor of ACTOR_NAMES) {
         const expected = admitted.has(actor) ? "admitted" : "refused";
         it(`${actor} is ${expected}`, async () => {
-          expect(await outcome(path, actor, input)).toBe(expected);
+          expect(await outcome(path, actor, input, settlesWith)).toBe(expected);
         });
       }
     });

@@ -52,8 +52,10 @@ async function archiveVersion(params: {
   savedBy: string;
   savedAt: string;
   lifecycleEvent: NoteLifecycleEvent;
+  /** Transaction handle to write through; defaults to the pooled client. */
+  executor?: Pick<ReturnType<typeof getDb>, "insert">;
 }): Promise<void> {
-  const db = getDb();
+  const db = params.executor ?? getDb();
   await db.insert(noteVersions).values({
     id: crypto.randomUUID(),
     note_id: params.noteId,
@@ -217,46 +219,46 @@ export async function updateNote(
     );
   }
 
-  // Archive the current version. updateNote is the draft-edit path — the
-  // archived snapshot represents the pre-edit draft state.
-  await archiveVersion({
-    noteId,
-    version: existing.version,
-    sections: existing.sections,
-    savedBy: existing.provider_id,
-    savedAt: now,
-    lifecycleEvent: "draft",
-  });
-
   const newVersion = existing.version + 1;
 
-  // Optimistic locking: when expectedVersion is provided, only update if the
-  // row hasn't been modified since the caller last read it.
-  // The status predicate keeps the edit from landing on a note that was
-  // signed between the read above and this write.
-  const whereClause = input.expectedVersion
-    ? and(
-        eq(clinicalNotes.id, noteId),
-        eq(clinicalNotes.status, "draft"),
-        eq(clinicalNotes.version, input.expectedVersion),
-      )
-    : and(eq(clinicalNotes.id, noteId), eq(clinicalNotes.status, "draft"));
+  // The write applies only to the row as it was read: still a draft, and
+  // still at the version the caller expects (the version read above when
+  // the caller did not pass expectedVersion). The edit and the archive of
+  // the pre-edit draft commit together or not at all.
+  const whereClause = and(
+    eq(clinicalNotes.id, noteId),
+    eq(clinicalNotes.status, "draft"),
+    eq(clinicalNotes.version, input.expectedVersion ?? existing.version),
+  );
 
-  // Update the note with new sections and incremented version
-  const result = await db
-    .update(clinicalNotes)
-    .set({
-      sections: input.sections,
-      version: newVersion,
-    })
-    .where(whereClause)
-    .returning({ id: clinicalNotes.id });
+  await db.transaction(async (tx) => {
+    const result = await tx
+      .update(clinicalNotes)
+      .set({
+        sections: input.sections,
+        version: newVersion,
+      })
+      .where(whereClause)
+      .returning({ id: clinicalNotes.id });
 
-  if (result.length === 0) {
-    throw new NoteConflictError(
-      "Note was modified by another user. Please refresh and try again.",
-    );
-  }
+    if (result.length === 0) {
+      throw new NoteConflictError(
+        "Note was modified by another user. Please refresh and try again.",
+      );
+    }
+
+    // updateNote is the draft-edit path — the archived snapshot is the
+    // pre-edit draft state.
+    await archiveVersion({
+      noteId,
+      version: existing.version,
+      sections: existing.sections,
+      savedBy: existing.provider_id,
+      savedAt: now,
+      lifecycleEvent: "draft",
+      executor: tx,
+    });
+  });
 
   await emitClinicalEvent({
     id: crypto.randomUUID(),
@@ -316,31 +318,42 @@ export async function signNote(
     );
   }
 
-  // Claim the draft first so two concurrent signers cannot both succeed,
-  // then archive the signed-at-time snapshot.
-  const claimed = await db
-    .update(clinicalNotes)
-    .set({
-      status: "signed",
-      signed_at: now,
-      signed_by: signedBy,
-    })
-    .where(and(eq(clinicalNotes.id, noteId), eq(clinicalNotes.status, "draft")))
-    .returning({ id: clinicalNotes.id });
+  // The signature applies only to the row as it was read: still a draft
+  // and still at the same version, so the content that is signed is the
+  // content that is archived and returned. The status change and the
+  // signed-at-time snapshot commit together or not at all.
+  await db.transaction(async (tx) => {
+    const claimed = await tx
+      .update(clinicalNotes)
+      .set({
+        status: "signed",
+        signed_at: now,
+        signed_by: signedBy,
+      })
+      .where(
+        and(
+          eq(clinicalNotes.id, noteId),
+          eq(clinicalNotes.status, "draft"),
+          eq(clinicalNotes.version, existing.version),
+        ),
+      )
+      .returning({ id: clinicalNotes.id });
 
-  if (claimed.length === 0) {
-    throw new NoteStateError(
-      'Cannot sign note: it is no longer in status "draft"',
-    );
-  }
+    if (claimed.length === 0) {
+      throw new NoteStateError(
+        "Cannot sign note: it was edited or signed by another request. Please refresh and try again.",
+      );
+    }
 
-  await archiveVersion({
-    noteId,
-    version: existing.version,
-    sections: existing.sections,
-    savedBy: signedBy,
-    savedAt: now,
-    lifecycleEvent: "signed",
+    await archiveVersion({
+      noteId,
+      version: existing.version,
+      sections: existing.sections,
+      savedBy: signedBy,
+      savedAt: now,
+      lifecycleEvent: "signed",
+      executor: tx,
+    });
   });
 
   await emitClinicalEvent({

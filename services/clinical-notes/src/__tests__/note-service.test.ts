@@ -16,6 +16,7 @@ vi.mock("@carebridge/db-schema", () => ({
     patient_id: "patient_id",
     provider_id: "provider_id",
     version: "version",
+    status: "status",
     created_at: "created_at",
   },
   noteVersions: {

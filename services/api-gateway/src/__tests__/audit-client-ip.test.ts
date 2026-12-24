@@ -102,6 +102,7 @@ vi.mock("drizzle-orm", () => ({
 vi.mock("../middleware/rbac.js", () => ({
   assertCareTeamAccess: vi.fn(async () => true),
   assertPermission: vi.fn(),
+  invalidateCareTeamCacheEntry: vi.fn(),
 }));
 
 vi.mock("@carebridge/clinical-notes", () => ({

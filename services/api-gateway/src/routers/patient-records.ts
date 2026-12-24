@@ -38,7 +38,7 @@ import {
   updateAllergySchema,
   overrideAllergyFlagSchema,
 } from "@carebridge/shared-types";
-import { normaliseScopes, type ScopeToken } from "@carebridge/shared-types";
+import { hasScope, normaliseScopes, type ScopeToken } from "@carebridge/shared-types";
 import { and, desc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import crypto from "node:crypto";
 import type { Context } from "../context.js";
@@ -46,6 +46,7 @@ import {
   PatientAccess,
   enforcePatientAccess,
   enforceRolePermission,
+  isClinicalRole,
 } from "../middleware/patient-access.js";
 
 const t = initTRPC.context<Context>().create();
@@ -321,10 +322,16 @@ export const patientRecordsRbacRouter = t.router({
       return db.select(patientListColumns).from(patients);
     }
 
-    // Family caregivers: only patients linked via an active family_relationships row.
+    // Family caregivers: only patients linked via an active
+    // family_relationships row whose scopes include view_summary — the
+    // same scope patients.getById asks for, since this returns the same
+    // demographic columns.
     if (ctx.user.role === "family_caregiver") {
-      const activeRelationships = await db
-        .select({ patient_user_id: familyRelationships.patient_id })
+      const relationships = await db
+        .select({
+          patient_user_id: familyRelationships.patient_id,
+          access_scopes: familyRelationships.access_scopes,
+        })
         .from(familyRelationships)
         .where(
           and(
@@ -332,6 +339,12 @@ export const patientRecordsRbacRouter = t.router({
             eq(familyRelationships.status, "active"),
           ),
         );
+      const activeRelationships = relationships.filter((r) =>
+        hasScope(
+          normaliseScopes((r.access_scopes ?? null) as ScopeToken[] | null),
+          "view_summary",
+        ),
+      );
       if (activeRelationships.length === 0) {
         return [];
       }
@@ -352,6 +365,11 @@ export const patientRecordsRbacRouter = t.router({
         return [];
       }
       return db.select(patientListColumns).from(patients).where(inArray(patients.id, patientRecordIds));
+    }
+
+    // Any role not handled above or below has no patient list.
+    if (!isClinicalRole(ctx.user.role)) {
+      return [];
     }
 
     // Clinicians (physician, specialist, nurse): only patients with an

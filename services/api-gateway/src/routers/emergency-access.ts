@@ -12,7 +12,7 @@ import { emergencyAccess, auditLog, patients } from "@carebridge/db-schema";
 import { eq, and, gt, isNull, desc } from "drizzle-orm";
 import crypto from "node:crypto";
 import type { Context } from "../context.js";
-import { assertPermission } from "../middleware/rbac.js";
+import { assertPermission, invalidateCareTeamCacheEntry } from "../middleware/rbac.js";
 import { isClinicalRole } from "../middleware/patient-access.js";
 
 const t = initTRPC.context<Context>().create();
@@ -83,12 +83,21 @@ export const emergencyAccessRbacRouter = t.router({
         timestamp: now.toISOString(),
       });
 
+      // Drop any cached "no access" answer for this pair so the grant is
+      // usable on the caller's next request.
+      invalidateCareTeamCacheEntry(ctx.user.id, input.patientId);
+
       return { id, expires_at: expiresAt.toISOString(), duration_hours: DEFAULT_ACCESS_HOURS };
     }),
 
   check: protectedProcedure
     .input(z.object({ patientId: z.string() }))
     .query(async ({ ctx, input }) => {
+      // Grants are honoured for clinical roles only, so no other role has
+      // emergency access to report.
+      if (!isClinicalRole(ctx.user.role)) {
+        return { hasAccess: false, expiresAt: null };
+      }
       const db = getDb();
       const now = new Date().toISOString();
 
