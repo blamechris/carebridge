@@ -15,6 +15,7 @@ import { handleAuthMe } from "./handlers/auth-me.js";
 import { redactUrlIds } from "@carebridge/phi-sanitizer";
 import { startBackgroundWorkers } from "./workers.js";
 import { startCareTeamInvalidationSubscriber } from "./middleware/rbac-invalidation-subscriber.js";
+import { closeCareTeamInvalidationPublisher } from "./middleware/rbac.js";
 
 const API_PORT = Number(process.env.API_PORT) || 4000;
 const API_HOST = process.env.API_HOST ?? "0.0.0.0";
@@ -205,6 +206,7 @@ async function main() {
   });
   server.addHook("onClose", async () => {
     await careTeamInvalidationSub.quit();
+    await closeCareTeamInvalidationPublisher();
   });
 
   // --- Start ---
