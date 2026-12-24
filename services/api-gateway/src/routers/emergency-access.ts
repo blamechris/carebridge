@@ -12,7 +12,7 @@ import { emergencyAccess, auditLog, patients } from "@carebridge/db-schema";
 import { eq, and, gt, isNull, desc } from "drizzle-orm";
 import crypto from "node:crypto";
 import type { Context } from "../context.js";
-import { assertPermission, invalidateCareTeamCacheEntry } from "../middleware/rbac.js";
+import { assertPermission, invalidateCareTeamCache } from "../middleware/rbac.js";
 import { isClinicalRole } from "../middleware/patient-access.js";
 
 const t = initTRPC.context<Context>().create();
@@ -85,7 +85,7 @@ export const emergencyAccessRbacRouter = t.router({
 
       // Drop any cached "no access" answer for this pair so the grant is
       // usable on the caller's next request.
-      invalidateCareTeamCacheEntry(ctx.user.id, input.patientId);
+      await invalidateCareTeamCache(ctx.user.id, input.patientId);
 
       return { id, expires_at: expiresAt.toISOString(), duration_hours: DEFAULT_ACCESS_HOURS };
     }),
@@ -128,9 +128,28 @@ export const emergencyAccessRbacRouter = t.router({
         "Only admins can revoke emergency access",
       );
       const db = getDb();
+      const [existing] = await db
+        .select({
+          id: emergencyAccess.id,
+          user_id: emergencyAccess.user_id,
+          patient_id: emergencyAccess.patient_id,
+        })
+        .from(emergencyAccess)
+        .where(eq(emergencyAccess.id, input.accessId))
+        .limit(1);
+      if (!existing) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Emergency access grant not found",
+        });
+      }
       await db.update(emergencyAccess)
         .set({ revoked_at: new Date().toISOString(), revoked_by: ctx.user.id })
         .where(eq(emergencyAccess.id, input.accessId));
+      await invalidateCareTeamCache(
+        existing.user_id as string,
+        existing.patient_id as string,
+      );
       return { revoked: true };
     }),
 
