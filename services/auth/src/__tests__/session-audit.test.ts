@@ -104,21 +104,22 @@ const mockDb = {
     // We'll stash a holder and resolve in .from().
     const holder: Record<string, unknown> = {};
     holder.from = vi.fn((table: unknown) => {
-      const rows =
+      const source: readonly object[] =
         table === SESSIONS_TABLE
-          ? [...sessionsStore]
+          ? sessionsStore
           : table === "USERS_TABLE"
-            ? [...usersStore]
+            ? usersStore
             : [];
+      // A result set is a snapshot: later writes to the store must not
+      // change rows a caller has already read.
+      const rows: Record<string, unknown>[] = source.map((r) => ({ ...r }));
       // Build a nested chain that supports .where().limit() or .where().orderBy()
       const nested: Record<string, unknown> = {};
       let filtered = rows;
       nested.where = vi.fn((_pred: unknown) => {
         lastPredicate = _pred;
         if (table === SESSIONS_TABLE) {
-          filtered = (filtered as Record<string, unknown>[]).filter((r) =>
-            matches(_pred as Pred, r),
-          );
+          filtered = filtered.filter((r) => matches(_pred as Pred, r));
         }
         return nested;
       });
