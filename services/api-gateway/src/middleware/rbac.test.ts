@@ -10,6 +10,8 @@ import {
   invalidateCareTeamCacheForPatient,
   applyInvalidationMessage,
   broadcastCareTeamInvalidation,
+  invalidateCareTeamCache,
+  closeCareTeamInvalidationPublisher,
   CARE_TEAM_INVALIDATE_CHANNEL,
 } from "./rbac.js";
 
@@ -24,6 +26,22 @@ function makeUser(role: User["role"]): User {
     updated_at: "2026-04-01T00:00:00.000Z",
   };
 }
+
+// Redis publisher used by invalidateCareTeamCache; behaviour set per test.
+const redisPublishMock = vi.fn();
+const redisQuitMock = vi.fn(async () => "OK");
+vi.mock("ioredis", () => ({
+  default: class {
+    publish = redisPublishMock;
+    quit = redisQuitMock;
+    on() {
+      return this;
+    }
+  },
+}));
+vi.mock("@carebridge/redis-config", () => ({
+  getRedisConnection: () => ({ host: "localhost", port: 6379 }),
+}));
 
 // Mock the db-schema module so we never hit a real database.
 const careTeamSelectMock = vi.fn();
@@ -602,5 +620,60 @@ describe("broadcastCareTeamInvalidation", () => {
     );
     expect(await assertCareTeamAccess("user-A", "patient-1")).toBe(false);
     expect(await assertCareTeamAccess("user-B", "patient-1")).toBe(false);
+  });
+});
+
+describe("invalidateCareTeamCache", () => {
+  beforeEach(() => {
+    clearCareTeamCache();
+    careTeamSelectMock.mockReset();
+    emergencySelectMock.mockReset();
+    emergencySelectMock.mockResolvedValue([]);
+    redisPublishMock.mockReset();
+  });
+
+  afterEach(async () => {
+    await closeCareTeamInvalidationPublisher();
+  });
+
+  async function primeCache() {
+    careTeamSelectMock
+      .mockResolvedValueOnce([{ id: "r-1" }])
+      .mockResolvedValueOnce([]);
+    expect(await assertCareTeamAccess("user-A", "patient-1")).toBe(true);
+  }
+
+  it("clears the local entry", async () => {
+    redisPublishMock.mockResolvedValue(1);
+    await primeCache();
+    await invalidateCareTeamCache("user-A", "patient-1");
+    expect(await assertCareTeamAccess("user-A", "patient-1")).toBe(false);
+  });
+
+  it("resolves without throwing when the publish rejects", async () => {
+    redisPublishMock.mockRejectedValue(new Error("redis down"));
+    await primeCache();
+    await expect(
+      invalidateCareTeamCache("user-A", "patient-1"),
+    ).resolves.toBeUndefined();
+    expect(await assertCareTeamAccess("user-A", "patient-1")).toBe(false);
+  });
+
+  it("resolves promptly when the publish never settles", async () => {
+    redisPublishMock.mockReturnValue(new Promise(() => undefined));
+    await primeCache();
+    const outcome = await Promise.race([
+      invalidateCareTeamCache("user-A", "patient-1").then(() => "done"),
+      new Promise((resolve) => setTimeout(() => resolve("timeout"), 500)),
+    ]);
+    expect(outcome).toBe("done");
+  });
+
+  it("quits the publisher on close", async () => {
+    redisPublishMock.mockResolvedValue(1);
+    redisQuitMock.mockClear();
+    await invalidateCareTeamCache("user-A", "patient-1");
+    await closeCareTeamInvalidationPublisher();
+    expect(redisQuitMock).toHaveBeenCalledTimes(1);
   });
 });

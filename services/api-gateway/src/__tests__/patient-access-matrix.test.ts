@@ -24,7 +24,7 @@
  * a patient (notifications by recipient, family access by relationship,
  * auth) are not part of this matrix; their own tests cover them.
  */
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { User, UserRole, ScopeToken } from "@carebridge/shared-types";
 
 const PATIENT = "aaaa1111-1111-4111-8111-111111111111";
@@ -44,6 +44,8 @@ const state = vi.hoisted(() => ({
   resourceStatus: "draft",
   /** Whether the caller holds a conversation participant row. */
   participant: true,
+  /** Answer assignment and grant lookups from `onCareTeam` instead of a stock row. */
+  strictAccess: false,
   /** Whether a lookup in the patients table finds a row. */
   patientExists: true,
   /** True while the schedule listing runs; it reads assignments through a stub. */
@@ -85,6 +87,12 @@ vi.mock("@carebridge/db-schema", () => {
     }
     if (tableName === "conversationParticipants" && !state.participant) return [];
     if (tableName === "patients" && !state.patientExists) return [];
+    if (state.strictAccess && tableName === "careTeamAssignments") {
+      return state.onCareTeam
+        ? [{ ...resourceRow, patient_id: "aaaa1111-1111-4111-8111-111111111111" }]
+        : [];
+    }
+    if (state.strictAccess && tableName === "emergencyAccess") return [];
     return [{ ...resourceRow, status: state.resourceStatus }];
   }
 
@@ -421,6 +429,8 @@ const ACTORS = {
   physicianOffTeam: { role: "physician", onCareTeam: false },
   specialistOnTeam: { role: "specialist", onCareTeam: true },
   nurseOnTeam: { role: "nurse", onCareTeam: true },
+  // Reaches the patient but holds no participant row in the conversation.
+  physicianNoThread: { role: "physician", onCareTeam: true, participant: false },
   nurseOffTeam: { role: "nurse", onCareTeam: false },
   patientSelf: { role: "patient", patientId: PATIENT, onCareTeam: false },
   patientOther: {
@@ -486,7 +496,9 @@ function ctxFor(name: ActorName): Context {
 
 const TEAM: ActorName[] = ["physicianOnTeam", "specialistOnTeam", "nurseOnTeam"];
 const PRESCRIBERS_ON_TEAM: ActorName[] = ["physicianOnTeam", "specialistOnTeam"];
+const NO_THREAD: ActorName[] = ["physicianNoThread"];
 const ALL_CLINICIANS: ActorName[] = [
+  "physicianNoThread",
   "physicianOnTeam",
   "physicianOffTeam",
   "specialistOnTeam",
@@ -496,28 +508,28 @@ const ALL_CLINICIANS: ActorName[] = [
 
 const ADMITTED = {
   // Reads of one part of the chart, by the caregiver scope that covers it.
-  "read:view_summary": ["admin", ...TEAM, "patientSelf", "caregiverAllScopes", "caregiverDefaultScopes"],
-  "read:view_labs": ["admin", ...TEAM, "patientSelf", "caregiverAllScopes", "caregiverLabsOnly"],
-  "read:view_medications": ["admin", ...TEAM, "patientSelf", "caregiverAllScopes"],
-  "read:view_notes": ["admin", ...TEAM, "patientSelf", "caregiverAllScopes"],
-  "read:view_appointments": ["admin", ...TEAM, "patientSelf", "caregiverAllScopes"],
+  "read:view_summary": ["admin", ...TEAM, ...NO_THREAD, "patientSelf", "caregiverAllScopes", "caregiverDefaultScopes"],
+  "read:view_labs": ["admin", ...TEAM, ...NO_THREAD, "patientSelf", "caregiverAllScopes", "caregiverLabsOnly"],
+  "read:view_medications": ["admin", ...TEAM, ...NO_THREAD, "patientSelf", "caregiverAllScopes"],
+  "read:view_notes": ["admin", ...TEAM, ...NO_THREAD, "patientSelf", "caregiverAllScopes"],
+  "read:view_appointments": ["admin", ...TEAM, ...NO_THREAD, "patientSelf", "caregiverAllScopes"],
   // The whole record in one response.
-  fullRecord: ["admin", ...TEAM, "patientSelf"],
+  fullRecord: ["admin", ...TEAM, ...NO_THREAD, "patientSelf"],
   // Material kept for the treating team.
-  careTeamRead: ["admin", ...TEAM],
+  careTeamRead: ["admin", ...TEAM, ...NO_THREAD],
   // Clinical writes any clinical role on the team may make.
-  clinicalWrite: ["admin", ...TEAM],
+  clinicalWrite: ["admin", ...TEAM, ...NO_THREAD],
   // Clinical writes reserved for physicians and specialists.
-  prescriberWrite: ["admin", ...PRESCRIBERS_ON_TEAM],
+  prescriberWrite: ["admin", ...PRESCRIBERS_ON_TEAM, ...NO_THREAD],
   // Managing the patient's appointments.
-  appointments: ["admin", ...TEAM, "patientSelf", "caregiverAllScopes"],
+  appointments: ["admin", ...TEAM, ...NO_THREAD, "patientSelf", "caregiverAllScopes"],
   // Messages in a conversation: participants who still reach the patient;
   // caregivers read with view_and_message.
   messagingRead: ["admin", ...TEAM, "patientSelf", "caregiverAllScopes"],
   // Posting in a conversation: caregivers never post.
   messagingWrite: ["admin", ...TEAM, "patientSelf"],
   // First-person symptom journal.
-  selfReport: ["admin", ...TEAM, "patientSelf"],
+  selfReport: ["admin", ...TEAM, ...NO_THREAD, "patientSelf"],
   // No patient yet / grant request: role alone decides.
   clinicalRole: ["admin", ...ALL_CLINICIANS],
   adminOnly: ["admin"],
@@ -1087,8 +1099,13 @@ describe("patients.list for a caregiver", () => {
 });
 
 describe("messaging.listConversations follows current access", () => {
+  afterEach(() => {
+    state.strictAccess = false;
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
+    state.strictAccess = true;
     state.resourceStatus = "draft";
     state.patientExists = true;
   });
@@ -1113,6 +1130,14 @@ describe("messaging.listConversations follows current access", () => {
       expect(await listAs(actor)).toEqual([]);
     });
   }
+
+  it("leaves the thread out for a clinician who reaches the patient but is not a participant", async () => {
+    expect(await listAs("physicianNoThread")).toEqual([]);
+  });
+
+  it("is empty for a role the rule does not know", async () => {
+    expect(await listAs("unknownRole")).toEqual([]);
+  });
 
   it("lists the thread for a caregiver with view_and_message", async () => {
     expect(await listAs("caregiverAllScopes")).toHaveLength(1);

@@ -4,6 +4,10 @@
  * Wraps the messaging service procedures with authentication and
  * authorization. userId is derived from ctx.user.id, never from client input.
  *
+ * Access is default-deny by role: patient, admin and clinical roles use the
+ * participant path, family_caregiver uses the delegated path, and any other
+ * role is refused (empty list for listConversations).
+ *
  * Access model (two paths; first match wins):
  *  1. Participant path (clinicians + patients): the caller is a direct
  *     member of `conversation_participants`. Clinical roles additionally
@@ -48,7 +52,7 @@ import crypto from "node:crypto";
 import type { Context } from "../context.js";
 import {
   PatientAccess,
-  checkPatientAccess,
+  filterReachablePatientIds,
   enforcePatientAccess,
   isClinicalRole,
 } from "../middleware/patient-access.js";
@@ -105,7 +109,8 @@ async function assertConversationAccess(userId: string, conversationId: string):
  *  - caregivers: the shared messaging rule (`view_and_message` scope); a
  *    missing conversation is FORBIDDEN, not NOT_FOUND;
  *  - clinical roles: a participant row AND current care-team access;
- *  - patients and admins: the participant row (admin as before).
+ *  - patients and admins: the participant row (admin as before);
+ *  - any other role: FORBIDDEN.
  */
 async function assertMessagingReadAccess(
   user: NonNullable<Context["user"]>,
@@ -135,6 +140,13 @@ async function assertMessagingReadAccess(
     return;
   }
 
+  if (user.role !== "patient" && user.role !== "admin" && !isClinicalRole(user.role)) {
+    throw new TRPCError({
+      code: "FORBIDDEN",
+      message: "Access denied: role not permitted to perform this operation",
+    });
+  }
+
   await assertConversationAccess(user.id, conversationId);
 
   if (isClinicalRole(user.role)) {
@@ -156,20 +168,6 @@ async function assertMessagingReadAccess(
       clientIp,
     );
   }
-}
-
-/** The subset of `patientIds` the caller may use messaging for. */
-async function filterAccessiblePatients(
-  user: NonNullable<Context["user"]>,
-  patientIds: string[],
-  clientIp?: string | null,
-): Promise<string[]> {
-  const decisions = await Promise.all(
-    patientIds.map((id) =>
-      checkPatientAccess(user, id, PatientAccess.messaging, clientIp),
-    ),
-  );
-  return patientIds.filter((_, i) => decisions[i].allowed);
 }
 
 export const messagingRbacRouter = t.router({
@@ -239,9 +237,10 @@ export const messagingRbacRouter = t.router({
             .filter((id): id is string => Boolean(id)),
         ),
       ];
-      const patientRecordIds = await filterAccessiblePatients(
+      const patientRecordIds = await filterReachablePatientIds(
         ctx.user,
         candidateIds,
+        PatientAccess.messaging,
         ctx.clientIp,
       );
       if (patientRecordIds.length === 0) return [];
@@ -251,6 +250,15 @@ export const messagingRbacRouter = t.router({
         .from(conversations)
         .where(inArray(conversations.patient_id, patientRecordIds))
         .orderBy(desc(conversations.updated_at));
+    }
+
+    // Only patients, admins and clinical roles have participant threads.
+    if (
+      ctx.user.role !== "patient" &&
+      ctx.user.role !== "admin" &&
+      !isClinicalRole(ctx.user.role)
+    ) {
+      return [];
     }
 
     const participantRows = await db
@@ -268,9 +276,10 @@ export const messagingRbacRouter = t.router({
     // Clinical roles only see threads for patients they currently reach.
     if (!isClinicalRole(ctx.user.role)) return rows;
     const accessible = new Set(
-      await filterAccessiblePatients(
+      await filterReachablePatientIds(
         ctx.user,
         [...new Set(rows.map((r) => r.patient_id as string))],
+        PatientAccess.messaging,
         ctx.clientIp,
       ),
     );

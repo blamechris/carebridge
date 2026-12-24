@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => {
   const state = {
     rows: [] as unknown[],
     updates: [] as Record<string, unknown>[],
+    updateWheres: [] as unknown[],
   };
   const invalidateCareTeamCache = vi.fn(
     async (_userId: string, _patientId: string) => undefined,
@@ -29,8 +30,9 @@ const mocks = vi.hoisted(() => {
     }),
     update: vi.fn(() => ({
       set: vi.fn((set: Record<string, unknown>) => ({
-        where: vi.fn(async () => {
+        where: vi.fn(async (predicate: unknown) => {
           state.updates.push(set);
+          state.updateWheres.push(predicate);
         }),
       })),
     })),
@@ -104,6 +106,7 @@ describe("emergencyAccess.revoke", () => {
     vi.clearAllMocks();
     mocks.state.rows = [];
     mocks.state.updates = [];
+    mocks.state.updateWheres = [];
   });
 
   it("answers NOT_FOUND for an unknown grant and changes nothing", async () => {
@@ -127,11 +130,38 @@ describe("emergencyAccess.revoke", () => {
     expect(mocks.invalidateCareTeamCache).toHaveBeenCalledWith(GRANTEE_ID, PATIENT_ID);
   });
 
+  it("updates the grant whose id was asked for", async () => {
+    mocks.state.rows = [{ id: GRANT_ID, user_id: GRANTEE_ID, patient_id: PATIENT_ID }];
+    await callerFor(makeUser("admin")).revoke({ accessId: GRANT_ID });
+    expect(mocks.state.updateWheres).toEqual([
+      { eq: "emergency_access.id", val: GRANT_ID },
+    ]);
+  });
+
   it("is refused for a non-admin", async () => {
     mocks.state.rows = [{ id: GRANT_ID, user_id: GRANTEE_ID, patient_id: PATIENT_ID }];
     await expect(
       callerFor(makeUser("physician")).revoke({ accessId: GRANT_ID }),
     ).rejects.toMatchObject({ code: "FORBIDDEN" });
     expect(mocks.invalidateCareTeamCache).not.toHaveBeenCalled();
+  });
+});
+
+describe("emergencyAccess.request", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.state.rows = [{ id: PATIENT_ID }];
+  });
+
+  it("drops the cached answer for the requester and patient", async () => {
+    const result = await callerFor(makeUser("physician")).request({
+      patientId: PATIENT_ID,
+      justification: "Urgent consult needed",
+    });
+    expect(result.duration_hours).toBeGreaterThan(0);
+    expect(mocks.invalidateCareTeamCache).toHaveBeenCalledWith(
+      "user-physician",
+      PATIENT_ID,
+    );
   });
 });

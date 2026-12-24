@@ -33,7 +33,7 @@ import type { UserRole } from "@carebridge/shared-types";
 import type { Context } from "../context.js";
 import {
   PatientAccess,
-  checkPatientAccess,
+  filterReachablePatientIds,
   isClinicalRole,
 } from "../middleware/patient-access.js";
 
@@ -68,7 +68,16 @@ async function applyCareTeamScope<
     summary_safe: string | null;
     related_flag_id: string | null;
   },
->(rows: R[], recipient: Recipient, clientIp?: string | null): Promise<R[]> {
+>(rows: R[], recipient: Recipient | null, clientIp?: string | null): Promise<R[]> {
+  // A recipient whose account cannot be found reaches nothing: every
+  // flag-linked row is returned in reduced form.
+  if (recipient === null) {
+    return rows.map((row) =>
+      row.related_flag_id
+        ? { ...row, title: row.summary_safe ?? "Notification", body: null, link: null }
+        : row,
+    );
+  }
   if (!isClinicalRole(recipient.role)) return rows;
   const flagIds = [
     ...new Set(
@@ -87,12 +96,14 @@ async function applyCareTeamScope<
   );
 
   const patientIds = [...new Set(patientByFlag.values())];
-  const decisions = await Promise.all(
-    patientIds.map((pid) =>
-      checkPatientAccess(recipient, pid, PatientAccess.careTeamRead, clientIp),
+  const accessible = new Set(
+    await filterReachablePatientIds(
+      recipient,
+      patientIds,
+      PatientAccess.careTeamRead,
+      clientIp,
     ),
   );
-  const accessible = new Set(patientIds.filter((_, i) => decisions[i].allowed));
 
   return rows.map((row) => {
     if (!row.related_flag_id) return row;
@@ -159,16 +170,15 @@ export const notificationsRbacRouter = t.router({
         .limit(50);
 
       // Reduce according to the RECIPIENT's role and access, not the caller's.
-      let recipient: Recipient | undefined = ctx.user;
+      let recipient: Recipient | null = ctx.user;
       if (input.userId !== ctx.user.id) {
         const [row] = await db
           .select({ id: users.id, role: users.role, patient_id: users.patient_id })
           .from(users)
           .where(eq(users.id, input.userId))
           .limit(1);
-        recipient = row as Recipient | undefined;
+        recipient = (row as Recipient | undefined) ?? null;
       }
-      if (!recipient) return rows;
       return applyCareTeamScope(rows, recipient, ctx.clientIp);
     }),
 

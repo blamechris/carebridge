@@ -195,17 +195,25 @@ export async function broadcastCareTeamInvalidation(
 }
 
 type InvalidationPublisher = Parameters<typeof broadcastCareTeamInvalidation>[0];
+type InvalidationClient = InvalidationPublisher & { quit: () => Promise<unknown> };
 
-let publisherPromise: Promise<InvalidationPublisher | null> | undefined;
+let publisherPromise: Promise<InvalidationClient | null> | undefined;
 
-async function getInvalidationPublisher(): Promise<InvalidationPublisher | null> {
+async function getInvalidationPublisher(): Promise<InvalidationClient | null> {
   publisherPromise ??= (async () => {
     try {
       const { default: Redis } = await import("ioredis");
       const { getRedisConnection } = await import("@carebridge/redis-config");
-      const client = new Redis(getRedisConnection());
+      // Bounded so a slow or unreachable Redis can never queue up work: no
+      // offline queue, one attempt per command, short command timeout.
+      const client = new Redis({
+        ...getRedisConnection(),
+        maxRetriesPerRequest: 1,
+        enableOfflineQueue: false,
+        commandTimeout: 1000,
+      });
       client.on("error", () => undefined);
-      return client as unknown as InvalidationPublisher;
+      return client as unknown as InvalidationClient;
     } catch {
       return null;
     }
@@ -214,24 +222,42 @@ async function getInvalidationPublisher(): Promise<InvalidationPublisher | null>
 }
 
 /**
+ * Quit the invalidation publisher if one was created. Call on shutdown.
+ */
+export async function closeCareTeamInvalidationPublisher(): Promise<void> {
+  const pending = publisherPromise;
+  publisherPromise = undefined;
+  if (!pending) return;
+  try {
+    const client = await pending;
+    await client?.quit();
+  } catch {
+    // Shutting down; nothing further to do.
+  }
+}
+
+/**
  * Invalidate the care-team cache entry for (userId, patientId) on this
  * replica and publish the invalidation so every other replica drops it too.
  * Call after any change to a user's care-team assignment or emergency grant.
- * Never throws: a publish problem leaves other replicas on the short TTL.
+ * The local entry is cleared synchronously; the publish is started but never
+ * awaited, so a slow or unavailable Redis cannot hold up the request. A
+ * publish problem leaves other replicas on the short TTL. Never throws.
  */
 export async function invalidateCareTeamCache(
   userId: string,
   patientId: string,
 ): Promise<void> {
   invalidateCareTeamCacheEntry(userId, patientId);
-  try {
-    const publisher = await getInvalidationPublisher();
-    if (publisher) {
-      await broadcastCareTeamInvalidation(publisher, userId, patientId);
-    }
-  } catch {
-    // Local entry is already cleared; other replicas fall back to the TTL.
-  }
+  void getInvalidationPublisher()
+    .then((publisher) =>
+      publisher
+        ? broadcastCareTeamInvalidation(publisher, userId, patientId)
+        : undefined,
+    )
+    .catch(() => {
+      // Other replicas fall back to the TTL.
+    });
 }
 
 /* ------------------------------------------------------------------ */

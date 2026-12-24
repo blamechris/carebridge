@@ -17,6 +17,15 @@ function formatRelative(iso: string): string {
   return `${Math.floor(hr / 24)}d ago`;
 }
 
+function threadErrorText(
+  error: { data?: { code?: string } | null } | null | undefined,
+  fallback: string,
+): string {
+  return error?.data?.code === "FORBIDDEN"
+    ? "You no longer have access to this conversation."
+    : fallback;
+}
+
 function MessagesContent() {
   const { user } = useAuth();
   const utils = trpc.useUtils();
@@ -119,6 +128,17 @@ function MessagesContent() {
           </div>
         ) : (
           <>
+            {messagesQuery.isError && (
+              <div role="alert" style={{ padding: "10px 16px", color: "#ef4444", fontSize: "0.85rem" }}>
+                {threadErrorText(messagesQuery.error, "Could not load messages.")}
+              </div>
+            )}
+            {sendMutation.isError && (
+              <div role="alert" style={{ padding: "10px 16px", color: "#ef4444", fontSize: "0.85rem" }}>
+                {threadErrorText(sendMutation.error, "Could not send the message.")}
+              </div>
+            )}
+
             {/* Messages */}
             <div style={{
               flex: 1,

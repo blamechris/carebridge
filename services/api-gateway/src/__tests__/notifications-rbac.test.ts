@@ -82,6 +82,17 @@ vi.mock("@carebridge/db-schema", () => ({
     is_read: "notifications.is_read",
     created_at: "notifications.created_at",
   },
+  careTeamAssignments: {
+    user_id: "care_team_assignments.user_id",
+    patient_id: "care_team_assignments.patient_id",
+    removed_at: "care_team_assignments.removed_at",
+  },
+  emergencyAccess: {
+    user_id: "emergency_access.user_id",
+    patient_id: "emergency_access.patient_id",
+    revoked_at: "emergency_access.revoked_at",
+    expires_at: "emergency_access.expires_at",
+  },
   clinicalFlags: { id: "clinical_flags.id", patient_id: "clinical_flags.patient_id" },
   users: { id: "users.id", role: "users.role", patient_id: "users.patient_id" },
   notificationPreferences: {
@@ -98,6 +109,8 @@ vi.mock("drizzle-orm", () => ({
   and: (...args: unknown[]) => ({ op: "and", args }),
   desc: (col: unknown) => ({ op: "desc", col }),
   inArray: (col: unknown, vals: unknown) => ({ op: "inArray", col, vals }),
+  isNull: (col: unknown) => ({ op: "isNull", col }),
+  gt: (col: unknown, val: unknown) => ({ op: "gt", col, val }),
 }));
 
 const care = vi.hoisted(() => ({ reachable: new Set<string>() }));
@@ -390,9 +403,12 @@ describe("notifications RBAC wrapper", () => {
     };
 
     it("returns full rows to a clinician who is on the patient's team", async () => {
-      care.reachable.add("p-1");
       notificationRows = [flagRow, plainRow];
-      queuedSelects.push(notificationRows, [{ id: "flag-1", patient_id: "p-1" }]);
+      queuedSelects.push(
+        notificationRows,
+        [{ id: "flag-1", patient_id: "p-1" }],
+        [{ patient_id: "p-1" }],
+      );
 
       const result = await notificationsRbacRouter
         .createCaller(makeCtx(physician))
@@ -402,7 +418,7 @@ describe("notifications RBAC wrapper", () => {
     });
 
     it("returns the reduced form to a clinician who is off the patient's team", async () => {
-      queuedSelects.push([flagRow, plainRow], [{ id: "flag-1", patient_id: "p-1" }]);
+      queuedSelects.push([flagRow, plainRow], [{ id: "flag-1", patient_id: "p-1" }], [], []);
 
       const result = await notificationsRbacRouter
         .createCaller(makeCtx(physician))
@@ -422,6 +438,8 @@ describe("notifications RBAC wrapper", () => {
       queuedSelects.push(
         [{ ...flagRow, summary_safe: null }],
         [{ id: "flag-1", patient_id: "p-1" }],
+        [],
+        [],
       );
       const [row] = await notificationsRbacRouter
         .createCaller(makeCtx(physician))
@@ -438,7 +456,7 @@ describe("notifications RBAC wrapper", () => {
     });
 
     it("keeps read state and urgency on a reduced row", async () => {
-      queuedSelects.push([flagRow], [{ id: "flag-1", patient_id: "p-1" }]);
+      queuedSelects.push([flagRow], [{ id: "flag-1", patient_id: "p-1" }], [], []);
       const [row] = await notificationsRbacRouter
         .createCaller(makeCtx(physician))
         .getMine({});
@@ -450,6 +468,8 @@ describe("notifications RBAC wrapper", () => {
         [flagRow],
         [{ id: physician.id, role: "physician", patient_id: null }],
         [{ id: "flag-1", patient_id: "p-1" }],
+        [],
+        [],
       );
 
       const [row] = await notificationsRbacRouter
@@ -461,6 +481,43 @@ describe("notifications RBAC wrapper", () => {
         body: null,
         link: null,
       });
+    });
+
+    it("returns flag-linked rows in reduced form when the recipient's account is missing", async () => {
+      queuedSelects.push([flagRow, plainRow], []);
+
+      const result = await notificationsRbacRouter
+        .createCaller(makeCtx(admin))
+        .getByUser({ userId: physician.id });
+
+      expect(result[0]).toEqual({
+        ...flagRow,
+        title: "A flag needs review",
+        body: null,
+        link: null,
+      });
+      expect(result[1]).toEqual(plainRow);
+    });
+
+    it("applies the caller's own access when a clinician reads their own rows via getByUser", async () => {
+      queuedSelects.push(
+        [flagRow],
+        [{ id: "flag-1", patient_id: "p-1" }],
+        [{ patient_id: "p-1" }],
+      );
+      const [row] = await notificationsRbacRouter
+        .createCaller(makeCtx(physician))
+        .getByUser({ userId: physician.id });
+      expect(row).toEqual(flagRow);
+    });
+
+    it("applies the same scope to a nurse recipient", async () => {
+      const nurse: NonNullable<Context["user"]> = { ...physician, id: "user-nurse", role: "nurse" };
+      queuedSelects.push([{ ...flagRow, user_id: nurse.id }], [{ id: "flag-1", patient_id: "p-1" }], [], []);
+      const [row] = await notificationsRbacRouter
+        .createCaller(makeCtx(nurse))
+        .getMine({});
+      expect(row).toMatchObject({ title: "A flag needs review", body: null, link: null });
     });
 
     it("leaves a patient recipient's rows unchanged", async () => {

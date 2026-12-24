@@ -27,13 +27,23 @@ const mocks = vi.hoisted(() => {
     /** Rows for a select that ends at `.where()` (no `.limit()`). */
     whereResults: unknown[][];
     insertedRows: { table: string; row: Record<string, unknown> }[];
-    updatedRows: { table: string; set: Record<string, unknown> }[];
+    updatedRows: {
+      table: string;
+      set: Record<string, unknown>;
+      where?: unknown;
+    }[];
+    /** Rows returned by `.returning()` on an assignment update. */
+    assignmentReturning: unknown[];
+    /** When true the member update claims no row (already removed). */
+    memberClaimEmpty: boolean;
     failTransactionAfterFirstInsert: boolean;
   } = {
     limitResults: [],
     whereResults: [],
     insertedRows: [],
     updatedRows: [],
+    assignmentReturning: [],
+    memberClaimEmpty: false,
     failTransactionAfterFirstInsert: false,
   };
 
@@ -77,8 +87,20 @@ const mocks = vi.hoisted(() => {
       })),
       update: fn((table: unknown) => ({
         set: fn((set: Record<string, unknown>) => ({
-          where: fn(async () => {
-            state.updatedRows.push({ table: tableOf(table), set });
+          where: fn((where: unknown) => {
+            const name = tableOf(table);
+            state.updatedRows.push({ table: name, set, where });
+            const result = {
+              returning: fn(async () => {
+                if (name === "care_team_members") {
+                  return state.memberClaimEmpty ? [] : [{ id: MEMBER_ID }];
+                }
+                return state.assignmentReturning;
+              }),
+              then: (resolve: (v: unknown) => unknown) =>
+                Promise.resolve(undefined).then(resolve),
+            };
+            return result;
           }),
         })),
       })),
@@ -174,6 +196,8 @@ function reset() {
   mocks.state.whereResults = [];
   mocks.state.insertedRows = [];
   mocks.state.updatedRows = [];
+  mocks.state.assignmentReturning = [];
+  mocks.state.memberClaimEmpty = false;
   mocks.state.failTransactionAfterFirstInsert = false;
 }
 
@@ -219,6 +243,16 @@ describe("careTeam.addMember", () => {
       role: "nurse",
       specialty: "Oncology",
     });
+  });
+
+  it("makes a new assignment usable at once by invalidating the cached answer", async () => {
+    await callerFor(makeUser("physician")).addMember({ ...input, assignment_role: "nursing" });
+    expect(mocks.invalidateCareTeamCache).toHaveBeenCalledWith(TARGET_PROVIDER_ID, PATIENT_ID);
+  });
+
+  it("does not invalidate when no assignment is created", async () => {
+    await callerFor(makeUser("physician")).addMember(input);
+    expect(mocks.invalidateCareTeamCache).not.toHaveBeenCalled();
   });
 
   it.each([["specialist"], ["admin"]] as const)("allows %s to add a member", async (role) => {
@@ -370,7 +404,6 @@ describe("careTeam.removeMember (soft delete)", () => {
     const result = await callerFor(makeUser("physician")).removeMember({ member_id: MEMBER_ID });
 
     expect(result).toMatchObject({ removed: true, member_id: MEMBER_ID });
-    expect(mocks.state.updatedRows).toHaveLength(1);
     expect(mocks.state.updatedRows[0]!.table).toBe("care_team_members");
     expect(mocks.state.updatedRows[0]!.set).toMatchObject({ is_active: false });
     expect(mocks.state.updatedRows[0]!.set.ended_at).toEqual(expect.any(String));
@@ -383,7 +416,7 @@ describe("careTeam.removeMember (soft delete)", () => {
 
   it("ends the provider's active assignment for the patient and invalidates the cache", async () => {
     mocks.state.limitResults = [[existing]];
-    mocks.state.whereResults = [[{ id: ASSIGNMENT_ID, role: "nurse" }]];
+    mocks.state.assignmentReturning = [{ id: ASSIGNMENT_ID, role: "nurse" }];
     const result = await callerFor(makeUser("physician")).removeMember({ member_id: MEMBER_ID });
 
     expect(result).toMatchObject({ removed: true, ended_assignments: 1 });
@@ -405,13 +438,64 @@ describe("careTeam.removeMember (soft delete)", () => {
     );
   });
 
-  it("leaves assignments alone when the provider has none active", async () => {
+  it("reports no ended assignments when the provider has none active", async () => {
     mocks.state.limitResults = [[existing]];
     const result = await callerFor(makeUser("physician")).removeMember({ member_id: MEMBER_ID });
     expect(result).toMatchObject({ removed: true, ended_assignments: 0 });
     expect(
+      auditRows().some((r) => r.row.action === "care_team_revoke_assignment"),
+    ).toBe(false);
+  });
+
+  it("audits each ended assignment and reports the count", async () => {
+    mocks.state.limitResults = [[existing]];
+    mocks.state.assignmentReturning = [
+      { id: ASSIGNMENT_ID, role: "nurse" },
+      { id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", role: "specialist" },
+    ];
+    const result = await callerFor(makeUser("physician")).removeMember({ member_id: MEMBER_ID });
+    expect(result).toMatchObject({ removed: true, ended_assignments: 2 });
+    expect(
+      auditRows().filter((r) => r.row.action === "care_team_revoke_assignment"),
+    ).toHaveLength(2);
+  });
+
+  it("restricts the assignment update to the provider, the patient and active rows", async () => {
+    mocks.state.limitResults = [[existing]];
+    mocks.state.assignmentReturning = [{ id: ASSIGNMENT_ID, role: "nurse" }];
+    await callerFor(makeUser("physician")).removeMember({ member_id: MEMBER_ID });
+    const update = mocks.state.updatedRows.find(
+      (r) => r.table === "care_team_assignments",
+    );
+    expect(update!.where).toEqual({
+      and: [
+        { eq: "care_team_assignments.user_id", val: TARGET_PROVIDER_ID },
+        { eq: "care_team_assignments.patient_id", val: PATIENT_ID },
+        { isNull: "care_team_assignments.removed_at" },
+      ],
+    });
+    const memberUpdate = mocks.state.updatedRows.find(
+      (r) => r.table === "care_team_members",
+    );
+    expect(memberUpdate!.where).toEqual({
+      and: [
+        { eq: "care_team_members.id", val: MEMBER_ID },
+        { eq: "care_team_members.is_active", val: true },
+      ],
+    });
+  });
+
+  it("ends nothing when another request already removed the member", async () => {
+    mocks.state.limitResults = [[existing]];
+    mocks.state.memberClaimEmpty = true;
+    mocks.state.assignmentReturning = [{ id: ASSIGNMENT_ID, role: "nurse" }];
+    const result = await callerFor(makeUser("physician")).removeMember({ member_id: MEMBER_ID });
+    expect(result).toEqual({ removed: true, member_id: MEMBER_ID });
+    expect(
       mocks.state.updatedRows.some((r) => r.table === "care_team_assignments"),
     ).toBe(false);
+    expect(auditRows()).toHaveLength(0);
+    expect(mocks.invalidateCareTeamCache).not.toHaveBeenCalled();
   });
 
   it("rejects nurse (FORBIDDEN)", async () => {
@@ -543,6 +627,11 @@ describe("careTeam.assignments.grant", () => {
       resource_type: "care_team_assignment",
       patient_id: PATIENT_ID,
     });
+  });
+
+  it("invalidates the cached answer so the grant is usable at once", async () => {
+    await callerFor(makeUser("physician")).assignments.grant(input);
+    expect(mocks.invalidateCareTeamCache).toHaveBeenCalledWith(TARGET_PROVIDER_ID, PATIENT_ID);
   });
 
   it.each([["nurse"], ["patient"]] as const)("rejects %s (FORBIDDEN)", async (role) => {

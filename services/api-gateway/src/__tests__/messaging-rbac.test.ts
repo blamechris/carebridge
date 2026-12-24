@@ -155,6 +155,12 @@ vi.mock("@carebridge/db-schema", () => ({
     patient_id: "care_team_assignments.patient_id",
     removed_at: "care_team_assignments.removed_at",
   },
+  emergencyAccess: {
+    user_id: "emergency_access.user_id",
+    patient_id: "emergency_access.patient_id",
+    revoked_at: "emergency_access.revoked_at",
+    expires_at: "emergency_access.expires_at",
+  },
   patients: { id: "patients.id" },
 }));
 
@@ -164,6 +170,7 @@ vi.mock("drizzle-orm", () => ({
   desc: (col: unknown) => ({ op: "desc", col }),
   inArray: (col: unknown, vals: unknown) => ({ op: "inArray", col, vals }),
   isNull: (col: unknown) => ({ op: "isNull", col }),
+  gt: (col: unknown, val: unknown) => ({ op: "gt", col, val }),
 }));
 
 vi.mock("@carebridge/redis-config", () => ({
@@ -707,6 +714,8 @@ describe("messaging router — clinicians follow current care-team membership", 
     mocks.setQueue([
       [{ conversation_id: CONVERSATION_ID }],
       [{ id: CONVERSATION_ID, patient_id: PATIENT_RECORD_ID, subject: "s" }],
+      [], // active assignments
+      [], // active grants
     ]);
     expect(
       await caller(makeUser("physician", CLINICIAN_ID)).listConversations(),
@@ -718,6 +727,7 @@ describe("messaging router — clinicians follow current care-team membership", 
     mocks.setQueue([
       [{ conversation_id: CONVERSATION_ID }],
       [{ id: CONVERSATION_ID, patient_id: PATIENT_RECORD_ID, subject: "s" }],
+      [{ patient_id: PATIENT_RECORD_ID }], // active assignments
     ]);
     expect(
       await caller(makeUser("physician", CLINICIAN_ID)).listConversations(),
