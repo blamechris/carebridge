@@ -468,14 +468,38 @@ describe("updateNote", () => {
       updateNote("nonexistent", { sections: updatedSections }),
     ).rejects.toThrow("Note nonexistent not found");
   });
+  for (const status of ["signed", "cosigned", "amended"]) {
+    it(`throws NoteStateError for a ${status} note and writes nothing`, async () => {
+      db.willSelect([{ ...existingRow, status }]);
+
+      await expect(
+        updateNote(NOTE_ID, { sections: updatedSections }),
+      ).rejects.toBeInstanceOf(NoteStateError);
+
+      expect(db.update).not.toHaveBeenCalled();
+      expect(db.insert).not.toHaveBeenCalled();
+      expect(emitClinicalEvent).not.toHaveBeenCalled();
+    });
+  }
+
+  it("throws NoteConflictError when the draft changed state before the write", async () => {
+    db.willSelect([existingRow]).willInsert().willUpdate([]);
+
+    await expect(
+      updateNote(NOTE_ID, { sections: updatedSections }),
+    ).rejects.toBeInstanceOf(NoteConflictError);
+
+    expect(emitClinicalEvent).not.toHaveBeenCalled();
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────
 // signNote
 // ─────────────────────────────────────────────────────────────────
+
 describe("signNote", () => {
   it("sets status to signed with signer and timestamp", async () => {
-    db.willSelect([existingRow]);
+    db.willSelect([existingRow]).willUpdate([{ id: NOTE_ID }]);
 
     const result = await signNote(NOTE_ID, PROVIDER_ID);
 
@@ -486,7 +510,7 @@ describe("signNote", () => {
   });
 
   it("calls db.update to persist the signed status", async () => {
-    db.willSelect([existingRow]);
+    db.willSelect([existingRow]).willUpdate([{ id: NOTE_ID }]);
 
     await signNote(NOTE_ID, PROVIDER_ID);
 
@@ -505,7 +529,7 @@ describe("signNote", () => {
   });
 
   it("emits a note.signed clinical event", async () => {
-    db.willSelect([existingRow]);
+    db.willSelect([existingRow]).willUpdate([{ id: NOTE_ID }]);
 
     await signNote(NOTE_ID, PROVIDER_ID);
 
@@ -558,7 +582,7 @@ describe("signNote", () => {
         },
       ],
     };
-    db.willSelect([signedDraftRow]);
+    db.willSelect([signedDraftRow]).willUpdate([{ id: NOTE_ID }]);
 
     await signNote(NOTE_ID, PROVIDER_ID);
 
@@ -588,7 +612,7 @@ describe("signNote", () => {
   });
 
   it("preserves the existing version number", async () => {
-    db.willSelect([existingRow]);
+    db.willSelect([existingRow]).willUpdate([{ id: NOTE_ID }]);
 
     const result = await signNote(NOTE_ID, PROVIDER_ID);
 
@@ -596,7 +620,7 @@ describe("signNote", () => {
   });
 
   it("archives a version row with lifecycle_event=signed", async () => {
-    db.willSelect([existingRow]);
+    db.willSelect([existingRow]).willUpdate([{ id: NOTE_ID }]);
 
     await signNote(NOTE_ID, PROVIDER_ID);
 
@@ -611,6 +635,27 @@ describe("signNote", () => {
     expect(archived.version).toBe(existingRow.version);
     expect(archived.saved_by).toBe(PROVIDER_ID);
     expect(archived.lifecycle_event).toBe("signed");
+  });
+  for (const status of ["signed", "cosigned", "amended"]) {
+    it(`throws NoteStateError for a ${status} note and writes nothing`, async () => {
+      db.willSelect([{ ...existingRow, status, signed_by: "someone" }]);
+
+      await expect(signNote(NOTE_ID, PROVIDER_ID)).rejects.toBeInstanceOf(NoteStateError);
+
+      expect(db.update).not.toHaveBeenCalled();
+      expect(db.insert).not.toHaveBeenCalled();
+      expect(emitClinicalEvent).not.toHaveBeenCalled();
+    });
+  }
+
+  it("throws NoteStateError when the draft was signed by someone else first", async () => {
+    // The row read as a draft, but the conditional update matched no row.
+    db.willSelect([existingRow]).willUpdate([]);
+
+    await expect(signNote(NOTE_ID, PROVIDER_ID)).rejects.toBeInstanceOf(NoteStateError);
+
+    expect(db.insert).not.toHaveBeenCalled();
+    expect(emitClinicalEvent).not.toHaveBeenCalled();
   });
 });
 
