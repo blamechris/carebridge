@@ -30,6 +30,7 @@ const usersStore: Array<{
 
 const insertedAuditEntries: Array<Record<string, unknown>> = [];
 const deletedSessionIds: string[] = [];
+let lastDeletePredicate: unknown = null;
 let updatedPasswordHash: string | null = null;
 
 function selectBuilder(rows: unknown[]) {
@@ -77,6 +78,7 @@ const mockDb = {
   })),
   delete: vi.fn((_table: unknown) => ({
     where: vi.fn((_pred: unknown) => {
+      lastDeletePredicate = _pred;
       // For changePassword, delete is called on sessions.
       // Track deletions but don't clear the store (tests check toDelete count via audit).
       const removed = sessionsStore.splice(0, sessionsStore.length);
@@ -152,6 +154,7 @@ function resetStores() {
   usersStore.length = 0;
   insertedAuditEntries.length = 0;
   deletedSessionIds.length = 0;
+  lastDeletePredicate = null;
   updatedPasswordHash = null;
 }
 
@@ -301,5 +304,10 @@ describe("auth.changePassword", () => {
 
     // The delete mock was called to revoke other sessions.
     expect(mockDb.delete).toHaveBeenCalled();
+    // Only the other sessions are removed; the caller's own session row is kept.
+    expect(lastDeletePredicate).toMatchObject({
+      op: "inArray",
+      values: ["other-session-1", "other-session-2"],
+    });
   });
 });

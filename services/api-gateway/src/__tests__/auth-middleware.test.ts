@@ -78,8 +78,10 @@ vi.mock("drizzle-orm", () => ({
   eq: (col: unknown, val: unknown) => ({ col, val }),
 }));
 
+const tokenSessionIds = vi.hoisted(() => new Map<string, string>());
+
 vi.mock("@carebridge/auth", () => ({
-  verifyJWT: async (token: string) => ({ sid: token }),
+  verifyJWT: async (token: string) => ({ sid: tokenSessionIds.get(token) ?? token }),
   JWTError: class JWTError extends Error {},
 }));
 
@@ -156,6 +158,22 @@ describe("authMiddleware", () => {
     expect(user?.id).toBe("user-1");
     expect(user?.is_active).toBe(true);
     expect((reply as unknown as Record<string, unknown>).code).not.toHaveBeenCalled();
+  });
+
+  it("sets request.sessionId to the session row id from the sid claim", async () => {
+    const presentedToken = "signed-token-value";
+    tokenSessionIds.set(presentedToken, "sess-row-1");
+    sessionRows = [{ id: "sess-row-1", user_id: "user-1", expires_at: FUTURE }];
+    userRows = [activeUser];
+
+    const request = makeRequest({
+      headers: { authorization: `Bearer ${presentedToken}` },
+    });
+
+    await authMiddleware(request, makeReply());
+
+    expect(request.sessionId).toBe("sess-row-1");
+    expect(request.sessionId).not.toBe(presentedToken);
   });
 
   it("returns 401 and deletes session for an inactive user", async () => {

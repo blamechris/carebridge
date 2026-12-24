@@ -47,6 +47,7 @@ function selectBuilder(rows: unknown[]) {
 
 // Predicate matchers for our fake where(): we record the most recent predicate.
 let lastPredicate: unknown = null;
+let lastDeletePredicate: unknown = null;
 
 const mockDb = {
   select: vi.fn((_shape?: unknown) => {
@@ -91,6 +92,7 @@ const mockDb = {
   })),
   delete: vi.fn((_table: unknown) => ({
     where: vi.fn((_pred: unknown) => {
+      lastDeletePredicate = _pred;
       // Clear matching sessions: tests use seeds where all rows are "matching"
       // for the delete call. We remove everything from sessionsStore.
       const removed = sessionsStore.splice(0, sessionsStore.length);
@@ -167,6 +169,7 @@ function resetStores() {
   usersStore.length = 0;
   insertedAuditEntries.length = 0;
   lastPredicate = null;
+  lastDeletePredicate = null;
 }
 
 function makeUser(id: string = "user-1") {
@@ -238,6 +241,31 @@ describe("session lifecycle audit events", () => {
       expect(entry.resource_type).toBe("session");
       expect(entry.resource_id).toBe("sess-to-logout");
       expect(entry.timestamp).toBeDefined();
+    });
+
+    it("deletes the session row matching ctx.sessionId and the caller's user id", async () => {
+      const rowId = "11111111-1111-4111-8111-111111111111";
+      usersStore.push(makeUser("user-1"));
+      sessionsStore.push({
+        id: rowId,
+        user_id: "user-1",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        created_at: new Date().toISOString(),
+      });
+
+      const caller = authRouter.createCaller(makeCtx("user-1", rowId));
+      await caller.logout();
+
+      expect(sessionsStore).toHaveLength(0);
+      expect(lastDeletePredicate).toMatchObject({
+        op: "and",
+        args: [
+          { op: "eq", val: rowId },
+          { op: "eq", val: "user-1" },
+        ],
+      });
+      const entry = insertedAuditEntries.find((e) => e.action === "session_logout")!;
+      expect(entry.resource_id).toBe(rowId);
     });
 
     it("does not write an audit entry when there is no sessionId", async () => {
