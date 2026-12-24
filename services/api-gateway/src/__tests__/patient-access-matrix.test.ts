@@ -65,6 +65,12 @@ vi.mock("@carebridge/db-schema", () => {
     summary: "",
     start_time: "2030-01-01T10:00:00.000Z",
     end_time: "2030-01-01T10:30:00.000Z",
+    appointment_type: "follow_up",
+    reason: "annual review",
+    location: "Room 1",
+    // A lookup of the provider's account resolves to an active clinician.
+    role: "physician",
+    is_active: true,
   };
 
   function rowsFor(tableName: string | undefined): unknown[] {
@@ -614,7 +620,7 @@ const NOT_PATIENT_SCOPED = new Set([
   "notes.templates.list",
   "notes.templates.get",
   "aiOversight.flags.getAllOpen", // the caller's own patients; covered below
-  "scheduling.appointments.listByProvider", // the caller's own schedule
+  "scheduling.appointments.listByProvider", // the caller's own schedule; covered below
   "scheduling.schedule.availability",
   "emergencyAccess.revoke", // admin permission; covered by the rbac tests
 ]);
@@ -865,6 +871,73 @@ describe("aiOversight.flags.getAllOpen returns the caller's inbox", () => {
       expect(vi.mocked(flagService.getOpenFlagsForPatients)).not.toHaveBeenCalled();
     });
   }
+});
+
+describe("scheduling.appointments.listByProvider follows care-team scope", () => {
+  const range = { startDate: "2030-01-01", endDate: "2030-01-31" };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    state.resourceStatus = "scheduled";
+    state.patientExists = true;
+  });
+
+  async function listAs(actor: ActorName): Promise<Array<Record<string, unknown>>> {
+    const a: Actor = ACTORS[actor];
+    state.onCareTeam = a.onCareTeam;
+    state.relationship =
+      a.scopes !== undefined ? { id: "rel-1", access_scopes: a.scopes } : null;
+    return (await call("scheduling.appointments.listByProvider", actor, range)) as Array<
+      Record<string, unknown>
+    >;
+  }
+
+  for (const actor of ["physicianOnTeam", "specialistOnTeam", "nurseOnTeam", "admin"] as ActorName[]) {
+    it(`gives ${actor} the full row`, async () => {
+      const rows = await listAs(actor);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        patient_id: PATIENT,
+        reason: "annual review",
+        location: "Room 1",
+      });
+    });
+  }
+
+  for (const actor of ["physicianOffTeam", "nurseOffTeam"] as ActorName[]) {
+    it(`gives ${actor} a busy slot for a patient outside their care team`, async () => {
+      const rows = await listAs(actor);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        id: RESOURCE,
+        start_time: "2030-01-01T10:00:00.000Z",
+        end_time: "2030-01-01T10:30:00.000Z",
+        status: "scheduled",
+        appointment_type: "follow_up",
+        patient_id: null,
+        reason: null,
+        location: null,
+      });
+    });
+  }
+
+  for (const actor of [
+    "patientSelf",
+    "patientOther",
+    "caregiverAllScopes",
+    "caregiverUnlinked",
+    "unknownRole",
+  ] as ActorName[]) {
+    it(`gives ${actor} an empty list`, async () => {
+      expect(await listAs(actor)).toEqual([]);
+    });
+  }
+
+  it("keeps every key of the full row in a busy slot", async () => {
+    const full = (await listAs("physicianOnTeam"))[0]!;
+    const busy = (await listAs("physicianOffTeam"))[0]!;
+    expect(Object.keys(busy)).toEqual(expect.arrayContaining(Object.keys(full)));
+  });
 });
 
 describe("caregiver relationship lookup", () => {

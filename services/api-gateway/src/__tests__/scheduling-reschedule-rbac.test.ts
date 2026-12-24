@@ -130,6 +130,8 @@ vi.mock("@carebridge/db-schema", () => ({
   users: {
     id: "users.id",
     patient_id: "users.patient_id",
+    role: "users.role",
+    is_active: "users.is_active",
   },
 }));
 
@@ -284,6 +286,44 @@ describe("schedulingRbacRouter.appointments.reschedule — atomic reschedule (#8
       callerFor(patient).appointments.reschedule(RESCHEDULE_INPUT),
     ).rejects.toMatchObject({ code: "FORBIDDEN" });
     expect(mocks.transactionFn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a start that is not a date-time", { newStartTime: "next week" }],
+    ["an end that is not a date-time", { newEndTime: "soon" }],
+    ["an end equal to the start", { newEndTime: "2026-05-10T15:00:00.000Z" }],
+    ["an end before the start", { newEndTime: "2026-05-10T14:00:00.000Z" }],
+    ["a duration over 8 hours", { newEndTime: "2026-05-11T15:00:00.000Z" }],
+  ])("rejects %s with BAD_REQUEST", async (_name, override) => {
+    const patient = makeUser("patient", PATIENT_USER_ID, {
+      patient_id: PATIENT_RECORD_ID,
+    });
+    mocks.state.queue = [[{ ...originalAppointment }], [{ ...originalAppointment }], []];
+    await expect(
+      callerFor(patient).appointments.reschedule({ ...RESCHEDULE_INPUT, ...override }),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(mocks.transactionFn).not.toHaveBeenCalled();
+    expect(mocks.insertFn).not.toHaveBeenCalled();
+  });
+
+  it("stores the new slot in normalised ISO form", async () => {
+    const patient = makeUser("patient", PATIENT_USER_ID, {
+      patient_id: PATIENT_RECORD_ID,
+    });
+    mocks.state.queue = [
+      [{ ...originalAppointment }],
+      [{ ...originalAppointment }],
+      [],
+    ];
+    const result = await callerFor(patient).appointments.reschedule({
+      ...RESCHEDULE_INPUT,
+      newStartTime: "2026-05-10T17:00:00+02:00",
+      newEndTime: "2026-05-10T17:30:00+02:00",
+    });
+    expect(result).toMatchObject({
+      start_time: "2026-05-10T15:00:00.000Z",
+      end_time: "2026-05-10T15:30:00.000Z",
+    });
   });
 
   it("rejects empty reschedule reason with BAD_REQUEST (Zod)", async () => {

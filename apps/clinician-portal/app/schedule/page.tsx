@@ -73,7 +73,7 @@ function ScheduleContent() {
         return {
           start: slot.start,
           end: slot.end,
-          patientId: appt.patient_id,
+          patientId: appt.patient_id ?? undefined,
           appointmentType: appt.appointment_type,
           reason: appt.reason ?? undefined,
           status: "booked" as const,
@@ -176,7 +176,7 @@ function ScheduleContent() {
                       {slot.appointmentType?.replace(/_/g, " ") ?? "Appointment"}
                     </div>
                     <div style={{ fontSize: "0.8rem", color: "#999" }}>
-                      {slot.reason ? slot.reason : `Patient ${slot.patientId?.slice(0, 8) ?? ""}`}
+                      {slot.reason ? slot.reason : slot.patientId ? `Patient ${slot.patientId.slice(0, 8)}` : "Booked"}
                     </div>
                   </div>
                 )}

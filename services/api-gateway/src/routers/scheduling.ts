@@ -20,6 +20,7 @@ import {
   appointments,
   providerSchedules,
   scheduleBlocks,
+  users,
 } from "@carebridge/db-schema";
 import { eq, and, gt, gte, lt, lte, desc, ne, sql } from "drizzle-orm";
 import crypto from "node:crypto";
@@ -35,6 +36,7 @@ import { createLogger } from "@carebridge/logger";
 import type { Context } from "../context.js";
 import {
   PatientAccess,
+  checkPatientAccess,
   enforcePatientAccess,
   isClinicalRole,
   ownPatientRecordId,
@@ -59,6 +61,107 @@ function providerBookingLock(providerId: string) {
   return sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
 }
 
+const isoDateTimeSchema = z.string().datetime({ offset: true });
+const calendarDateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+
+/** An appointment may not run longer than this. */
+const MAX_APPOINTMENT_MS = 8 * 60 * 60 * 1000;
+/** A new booking may start at most this far before now. */
+const PAST_GRACE_MS = 5 * 60 * 1000;
+
+/**
+ * Stored times compare as text, so every value is normalised to
+ * `toISOString()` form before it is compared or saved. Rows written before
+ * this check can hold other text; queries that compare stored times skip
+ * those rows with this pattern so they cannot block a booking.
+ */
+const STORED_ISO_PATTERN =
+  "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$";
+
+function storedTimesAreIso() {
+  return sql`${appointments.start_time} ~ ${STORED_ISO_PATTERN} and ${appointments.end_time} ~ ${STORED_ISO_PATTERN}`;
+}
+
+function badRequest(message: string): never {
+  throw new TRPCError({ code: "BAD_REQUEST", message });
+}
+
+function parseDateTime(value: string, label: string): string {
+  if (!isoDateTimeSchema.safeParse(value).success) {
+    badRequest(`${label} must be an ISO-8601 date and time with a UTC offset`);
+  }
+  return new Date(value).toISOString();
+}
+
+/** Validate and normalise an appointment's start and end. */
+function parseAppointmentWindow(
+  startValue: string,
+  endValue: string,
+  options: { allowPast: boolean },
+): { start: string; end: string } {
+  const start = parseDateTime(startValue, "Start time");
+  const end = parseDateTime(endValue, "End time");
+  const startMs = new Date(start).getTime();
+  const endMs = new Date(end).getTime();
+  if (endMs <= startMs) {
+    badRequest("End time must be after the start time");
+  }
+  if (endMs - startMs > MAX_APPOINTMENT_MS) {
+    badRequest("An appointment cannot be longer than 8 hours");
+  }
+  if (!options.allowPast && startMs < Date.now() - PAST_GRACE_MS) {
+    badRequest("Appointments cannot be booked in the past");
+  }
+  return { start, end };
+}
+
+function isCalendarDate(value: string): boolean {
+  if (!calendarDateSchema.safeParse(value).success) return false;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+/** A range bound from a list query: a calendar date or an ISO date-time. */
+function parseRangeBound(value: string, label: string, edge: "start" | "end"): string {
+  if (calendarDateSchema.safeParse(value).success) {
+    if (!isCalendarDate(value)) badRequest(`${label} must be a real calendar date`);
+    return `${value}T${edge === "start" ? "00:00:00.000" : "23:59:59.999"}Z`;
+  }
+  return parseDateTime(value, label);
+}
+
+/** The fields of an appointment row a viewer without access to the patient does not see. */
+type BusySlotHidden =
+  | "patient_id"
+  | "location"
+  | "reason"
+  | "notes"
+  | "encounter_id"
+  | "cancelled_by"
+  | "cancel_reason"
+  | "reminder_24h_job_id"
+  | "reminder_2h_job_id";
+
+type AppointmentRow = typeof appointments.$inferSelect;
+type ScheduleRow = {
+  [K in keyof AppointmentRow]: K extends BusySlotHidden ? AppointmentRow[K] | null : AppointmentRow[K];
+};
+
+function toBusySlot(row: AppointmentRow): ScheduleRow {
+  return {
+    ...row,
+    patient_id: null,
+    location: null,
+    reason: null,
+    notes: null,
+    encounter_id: null,
+    cancelled_by: null,
+    cancel_reason: null,
+    reminder_24h_job_id: null,
+    reminder_2h_job_id: null,
+  };
+}
+
 export const schedulingRbacRouter = t.router({
   appointments: t.router({
     listByPatient: protectedProcedure
@@ -74,19 +177,39 @@ export const schedulingRbacRouter = t.router({
 
     listByProvider: protectedProcedure
       .input(z.object({ startDate: z.string(), endDate: z.string() }))
-      .query(async ({ ctx, input }) => {
-        // Providers see their own schedule; admins could see anyone's
+      .query(async ({ ctx, input }): Promise<ScheduleRow[]> => {
+        // A provider's schedule is for clinical roles and admins.
+        if (!isClinicalRole(ctx.user.role) && ctx.user.role !== "admin") {
+          return [];
+        }
+        const startDate = parseRangeBound(input.startDate, "Start date", "start");
+        const endDate = parseRangeBound(input.endDate, "End date", "end");
         const providerId = ctx.user.id;
         const db = getDb();
-        return db.select().from(appointments)
+        const rows = await db.select().from(appointments)
           .where(
             and(
               eq(appointments.provider_id, providerId),
-              gte(appointments.start_time, input.startDate),
-              lte(appointments.start_time, input.endDate),
+              gte(appointments.start_time, startDate),
+              lte(appointments.start_time, endDate),
             ),
           )
           .orderBy(appointments.start_time);
+
+        // Full detail for patients on the caller's care team; a busy slot
+        // (time, type and status only) for everyone else's.
+        const patientIds = [...new Set(rows.map((row) => row.patient_id))];
+        const accessible = new Set<string>();
+        for (const patientId of patientIds) {
+          const decision = await checkPatientAccess(
+            ctx.user,
+            patientId,
+            PatientAccess.careTeamRead,
+            ctx.clientIp,
+          );
+          if (decision.allowed) accessible.add(patientId);
+        }
+        return rows.map((row) => (accessible.has(row.patient_id) ? row : toBusySlot(row)));
       }),
 
     create: protectedProcedure
@@ -106,6 +229,10 @@ export const schedulingRbacRouter = t.router({
         reason: z.string().optional(),
       }))
       .mutation(async ({ ctx, input }) => {
+        const window = parseAppointmentWindow(input.startTime, input.endTime, {
+          allowPast: false,
+        });
+
         // Resolve the target patient record.
         //  - patient role: default to the caller's linked record when absent;
         //    when present it must match (prevents a patient booking for
@@ -134,6 +261,18 @@ export const schedulingRbacRouter = t.router({
         await enforcePatientAccess(ctx.user, patientId, PatientAccess.manageAppointments, ctx.clientIp);
 
         const db = getDb();
+
+        // Looked up after the access check so the answer does not depend on
+        // who is asking.
+        const [provider] = await db
+          .select({ id: users.id, role: users.role, is_active: users.is_active })
+          .from(users)
+          .where(eq(users.id, input.providerId))
+          .limit(1);
+        if (!provider || !provider.is_active || !isClinicalRole(provider.role)) {
+          badRequest("Unknown provider");
+        }
+
         const now = new Date().toISOString();
 
         return db.transaction(async (tx) => {
@@ -147,8 +286,9 @@ export const schedulingRbacRouter = t.router({
                 eq(appointments.provider_id, input.providerId),
                 ne(appointments.status, "cancelled"),
                 // Half-open intervals match the availability check.
-                lt(appointments.start_time, input.endTime),
-                gt(appointments.end_time, input.startTime),
+                storedTimesAreIso(),
+                lt(appointments.start_time, window.end),
+                gt(appointments.end_time, window.start),
               ),
             )
             .limit(1);
@@ -168,8 +308,8 @@ export const schedulingRbacRouter = t.router({
             patient_id: patientId,
             provider_id: input.providerId,
             appointment_type: input.appointmentType,
-            start_time: input.startTime,
-            end_time: input.endTime,
+            start_time: window.start,
+            end_time: window.end,
             status: "scheduled",
             location: input.location ?? null,
             reason: input.reason ?? null,
@@ -300,6 +440,9 @@ export const schedulingRbacRouter = t.router({
         reason: cancelReasonSchema,
       }))
       .mutation(async ({ ctx, input }) => {
+        const window = parseAppointmentWindow(input.newStartTime, input.newEndTime, {
+          allowPast: true,
+        });
         const db = getDb();
 
         // Pre-transaction lookup: resolve the patient for the access check
@@ -372,8 +515,9 @@ export const schedulingRbacRouter = t.router({
                 eq(appointments.provider_id, current.provider_id),
                 ne(appointments.status, "cancelled"),
                 ne(appointments.id, input.appointmentId),
-                lt(appointments.start_time, input.newEndTime),
-                gt(appointments.end_time, input.newStartTime),
+                storedTimesAreIso(),
+                lt(appointments.start_time, window.end),
+                gt(appointments.end_time, window.start),
               ),
             )
             .limit(1);
@@ -422,8 +566,8 @@ export const schedulingRbacRouter = t.router({
             patient_id: current.patient_id,
             provider_id: current.provider_id,
             appointment_type: current.appointment_type,
-            start_time: input.newStartTime,
-            end_time: input.newEndTime,
+            start_time: window.start,
+            end_time: window.end,
             status: "scheduled",
             location: current.location ?? null,
             reason: current.reason ?? null,
@@ -463,6 +607,9 @@ export const schedulingRbacRouter = t.router({
     availability: protectedProcedure
       .input(z.object({ providerId: z.string(), date: z.string() }))
       .query(async ({ input }) => {
+        if (!isCalendarDate(input.date)) {
+          badRequest("Date must be a calendar date in YYYY-MM-DD form");
+        }
         const db = getDb();
         // `date` is a YYYY-MM-DD calendar date and slots are built on that
         // UTC day below, so take its weekday in UTC too. getDay() would use
@@ -489,6 +636,7 @@ export const schedulingRbacRouter = t.router({
             and(
               eq(appointments.provider_id, input.providerId),
               ne(appointments.status, "cancelled"),
+              storedTimesAreIso(),
               gte(appointments.start_time, dayStart),
               lte(appointments.start_time, dayEnd),
             ),

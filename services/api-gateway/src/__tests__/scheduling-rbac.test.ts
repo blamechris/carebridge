@@ -29,11 +29,19 @@ const CAREGIVER_ID = "77777777-7777-4777-8777-777777777777";
 
 const APPOINTMENT_ID = "cccc3333-3333-4333-8333-333333333333";
 
+// A fresh object per call: the mock store hands rows out by reference.
+const providerRow = (overrides: Record<string, unknown> = {}) => ({
+  id: PROVIDER_ID,
+  role: "physician",
+  is_active: true,
+  ...overrides,
+});
+
 const BOOK_INPUT = {
   providerId: PROVIDER_ID,
   appointmentType: "follow_up" as const,
-  startTime: "2026-05-01T15:00:00.000Z",
-  endTime: "2026-05-01T15:30:00.000Z",
+  startTime: "2099-05-01T15:00:00.000Z",
+  endTime: "2099-05-01T15:30:00.000Z",
   location: "Main Clinic",
   reason: "follow-up",
 };
@@ -144,6 +152,8 @@ vi.mock("@carebridge/db-schema", () => ({
   users: {
     id: "users.id",
     patient_id: "users.patient_id",
+    role: "users.role",
+    is_active: "users.is_active",
   },
 }));
 
@@ -232,7 +242,7 @@ describe("schedulingRbacRouter.appointments.create — patient-ownership enforce
       patient_id: PATIENT_RECORD_ID,
     });
     // tx.select overlapping appointments -> empty (no conflict)
-    mocks.state.queue = [[]];
+    mocks.state.queue = [[providerRow()], []];
     const result = await callerFor(patient).appointments.create({
       ...BOOK_INPUT,
       patientId: PATIENT_RECORD_ID,
@@ -244,7 +254,7 @@ describe("schedulingRbacRouter.appointments.create — patient-ownership enforce
     const patient = makeUser("patient", PATIENT_USER_ID, {
       patient_id: PATIENT_RECORD_ID,
     });
-    mocks.state.queue = [[{ id: APPOINTMENT_ID }]];
+    mocks.state.queue = [[providerRow()], [{ id: APPOINTMENT_ID }]];
 
     await expect(
       callerFor(patient).appointments.create(BOOK_INPUT),
@@ -257,7 +267,7 @@ describe("schedulingRbacRouter.appointments.create — patient-ownership enforce
     const patient = makeUser("patient", PATIENT_USER_ID, {
       patient_id: PATIENT_RECORD_ID,
     });
-    mocks.state.queue = [[]];
+    mocks.state.queue = [[providerRow()], []];
     const result = await callerFor(patient).appointments.create(BOOK_INPUT);
     expect(result).toMatchObject({ patient_id: PATIENT_RECORD_ID });
   });
@@ -281,7 +291,7 @@ describe("schedulingRbacRouter.appointments.create — patient-ownership enforce
   it("allows a physician on the care team to book for a patient", async () => {
     mocks.assertCareTeamAccess.mockImplementation(async () => true);
     const physician = makeUser("physician", PROVIDER_ID);
-    mocks.state.queue = [[]];
+    mocks.state.queue = [[providerRow()], []];
     const result = await callerFor(physician).appointments.create({
       ...BOOK_INPUT,
       patientId: PATIENT_RECORD_ID,
@@ -339,7 +349,7 @@ describe("schedulingRbacRouter.appointments.create — patient-ownership enforce
 
   it("allows an admin to book cross-patient (unrestricted)", async () => {
     const admin = makeUser("admin", ADMIN_ID);
-    mocks.state.queue = [[]];
+    mocks.state.queue = [[providerRow()], []];
     const result = await callerFor(admin).appointments.create({
       ...BOOK_INPUT,
       patientId: OTHER_PATIENT_RECORD_ID,
@@ -352,8 +362,8 @@ describe("schedulingRbacRouter.appointments.create — patient-ownership enforce
 
   it("allows a family_caregiver whose relationship includes view_appointments to book", async () => {
     const caregiver = makeUser("family_caregiver", CAREGIVER_ID);
-    // Queue: [active relationship row, overlapping check empty]
-    mocks.state.queue = [[{ id: "rel-1", access_scopes: ["view_appointments"] }], []];
+    // Queue: [active relationship row, provider lookup, overlapping check empty]
+    mocks.state.queue = [[{ id: "rel-1", access_scopes: ["view_appointments"] }], [providerRow()], []];
     const result = await callerFor(caregiver).appointments.create({
       ...BOOK_INPUT,
       patientId: PATIENT_RECORD_ID,
@@ -385,6 +395,146 @@ describe("schedulingRbacRouter.appointments.create — patient-ownership enforce
       }),
     ).rejects.toMatchObject({ code: "FORBIDDEN" });
     expect(mocks.transactionFn).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// appointments.create — time and provider validation
+// ---------------------------------------------------------------------------
+
+describe("schedulingRbacRouter.appointments.create — time and provider validation", () => {
+  const patient = () =>
+    makeUser("patient", PATIENT_USER_ID, { patient_id: PATIENT_RECORD_ID });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.state.queue = [];
+    mocks.state.default = [];
+    mocks.assertCareTeamAccess.mockImplementation(async () => true);
+  });
+
+  it.each([
+    ["a start that is not a date-time", { startTime: "tomorrow morning" }],
+    ["an end that is not a date-time", { endTime: "not-a-time" }],
+    ["a date-time without an offset", { startTime: "2099-05-01T15:00:00" }],
+    ["an end equal to the start", { endTime: "2099-05-01T15:00:00.000Z" }],
+    ["an end before the start", { endTime: "2099-05-01T14:30:00.000Z" }],
+    ["a duration over 8 hours", { endTime: "2099-05-01T23:30:00.000Z" }],
+    ["a start in the past", {
+      startTime: "2020-05-01T15:00:00.000Z",
+      endTime: "2020-05-01T15:30:00.000Z",
+    }],
+  ])("rejects %s with BAD_REQUEST", async (_name, override) => {
+    mocks.state.queue = [[providerRow()], []];
+    await expect(
+      callerFor(patient()).appointments.create({ ...BOOK_INPUT, ...override }),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(mocks.transactionFn).not.toHaveBeenCalled();
+    expect(mocks.insertFn).not.toHaveBeenCalled();
+  });
+
+  it("accepts a duration of exactly 8 hours", async () => {
+    mocks.state.queue = [[providerRow()], []];
+    const result = await callerFor(patient()).appointments.create({
+      ...BOOK_INPUT,
+      endTime: "2099-05-01T23:00:00.000Z",
+    });
+    expect(result).toMatchObject({ end_time: "2099-05-01T23:00:00.000Z" });
+  });
+
+  it("accepts a start a minute in the past", async () => {
+    const start = new Date(Date.now() - 60 * 1000);
+    mocks.state.queue = [[providerRow()], []];
+    const result = await callerFor(patient()).appointments.create({
+      ...BOOK_INPUT,
+      startTime: start.toISOString(),
+      endTime: new Date(start.getTime() + 30 * 60 * 1000).toISOString(),
+    });
+    expect(result).toMatchObject({ status: "scheduled" });
+  });
+
+  it.each([
+    ["no such user", []],
+    ["an inactive user", [providerRow({ is_active: false })]],
+    ["a patient account", [providerRow({ role: "patient" })]],
+    ["an admin account", [providerRow({ role: "admin" })]],
+    ["a caregiver account", [providerRow({ role: "family_caregiver" })]],
+  ])("rejects a providerId naming %s with BAD_REQUEST", async (_name, rows) => {
+    mocks.state.queue = [rows];
+    await expect(
+      callerFor(patient()).appointments.create(BOOK_INPUT),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST", message: "Unknown provider" });
+    expect(mocks.transactionFn).not.toHaveBeenCalled();
+  });
+
+  it.each(["physician", "specialist", "nurse"])("accepts a %s as provider", async (role) => {
+    mocks.state.queue = [[providerRow({ role })], []];
+    const result = await callerFor(patient()).appointments.create(BOOK_INPUT);
+    expect(result).toMatchObject({ provider_id: PROVIDER_ID });
+  });
+
+  it("checks patient access before looking the provider up", async () => {
+    mocks.assertCareTeamAccess.mockImplementation(async () => false);
+    mocks.state.queue = [];
+    await expect(
+      callerFor(makeUser("physician", NURSE_ID)).appointments.create({
+        ...BOOK_INPUT,
+        patientId: PATIENT_RECORD_ID,
+      }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+  });
+
+  it("stores times in normalised ISO form", async () => {
+    mocks.state.queue = [[providerRow()], []];
+    const result = await callerFor(patient()).appointments.create({
+      ...BOOK_INPUT,
+      startTime: "2099-05-01T17:00:00+02:00",
+      endTime: "2099-05-01T17:30:00+02:00",
+    });
+    expect(result).toMatchObject({
+      start_time: "2099-05-01T15:00:00.000Z",
+      end_time: "2099-05-01T15:30:00.000Z",
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// listByProvider / availability — range input
+// ---------------------------------------------------------------------------
+
+describe("schedulingRbacRouter list inputs", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.state.queue = [];
+    mocks.state.default = [];
+    mocks.assertCareTeamAccess.mockImplementation(async () => true);
+  });
+
+  it("rejects a listByProvider range that is not a date or date-time", async () => {
+    await expect(
+      callerFor(makeUser("physician", PROVIDER_ID)).appointments.listByProvider({
+        startDate: "yesterday",
+        endDate: "2099-05-01T23:59:59.999Z",
+      }),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+  });
+
+  it("accepts the full-day range the clinician portal sends", async () => {
+    await expect(
+      callerFor(makeUser("physician", PROVIDER_ID)).appointments.listByProvider({
+        startDate: "2099-05-01T00:00:00.000Z",
+        endDate: "2099-05-01T23:59:59.999Z",
+      }),
+    ).resolves.toEqual([]);
+  });
+
+  it("rejects an availability date that is not a calendar date", async () => {
+    await expect(
+      callerFor(makeUser("physician", PROVIDER_ID)).schedule.availability({
+        providerId: PROVIDER_ID,
+        date: "2099-02-30",
+      }),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
   });
 });
 
