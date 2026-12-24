@@ -27,8 +27,7 @@ import {
   clearMFAAttempts,
 } from "./mfa-rate-limit.js";
 import {
-  isLoginLocked,
-  recordFailedLogin,
+  consumeLoginAttempt,
   clearFailedLogins,
 } from "./login-rate-limit.js";
 import {
@@ -300,7 +299,7 @@ export const authRouter = t.router({
     const db = getDb();
 
     // Same refusal whether or not the account exists.
-    if (await isLoginLocked(input.email)) {
+    if (!(await consumeLoginAttempt(input.email))) {
       throw new TRPCError({
         code: "TOO_MANY_REQUESTS",
         message: "Too many sign-in attempts. Try again later.",
@@ -315,7 +314,6 @@ export const authRouter = t.router({
 
     if (userRows.length === 0) {
       await checkPassword(input.password, await getDummyPasswordHash());
-      await recordFailedLogin(input.email);
       throw new TRPCError({
         code: "UNAUTHORIZED",
         message: "Invalid email or password.",
@@ -325,7 +323,6 @@ export const authRouter = t.router({
     const row = userRows[0]!;
 
     if (!(await checkPassword(input.password, row.password_hash))) {
-      await recordFailedLogin(input.email);
       throw new TRPCError({
         code: "UNAUTHORIZED",
         message: "Invalid email or password.",

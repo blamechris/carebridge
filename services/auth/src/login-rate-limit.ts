@@ -4,7 +4,8 @@
  * - 10 failed attempts per 15-minute window, keyed on a SHA-256 of the
  *   normalized (trimmed, lower-cased) email so the raw address is never
  *   stored in Redis.
- * - The count is atomic (INCR + EXPIRE on the first increment).
+ * - The count is atomic (INCR + EXPIRE on the first increment) and taken
+ *   before the password check.
  * - A successful password check clears the count.
  * - The key is derived from the submitted email only, so an existing and a
  *   missing account behave identically.
@@ -29,19 +30,20 @@ function loginKey(email: string): string {
   return `${KEY_PREFIX}${digest}`;
 }
 
-/** True when the email has already used up its failed-attempt budget. */
-export async function isLoginLocked(email: string): Promise<boolean> {
-  const raw = await getRedis().get(loginKey(email));
-  return raw !== null && Number(raw) >= LOGIN_MAX_FAILED_ATTEMPTS;
-}
-
-/** Atomically count one failed sign-in for the email. */
-export async function recordFailedLogin(email: string): Promise<void> {
-  await incrementWindowCounter(
+/**
+ * Atomically count one sign-in attempt for the email and report whether it
+ * is within the budget. The attempt is counted before the password is
+ * checked, so attempts made at the same moment cannot all pass a stale
+ * check; a successful password check clears the count, so only failed
+ * attempts accumulate.
+ */
+export async function consumeLoginAttempt(email: string): Promise<boolean> {
+  const result = await incrementWindowCounter(
     loginKey(email),
     LOGIN_MAX_FAILED_ATTEMPTS,
     LOGIN_WINDOW_SECONDS,
   );
+  return result.allowed;
 }
 
 /** Clear the failed-sign-in count after a successful password check. */
