@@ -282,7 +282,7 @@ describe("notification stream", () => {
     const { handler } = makeServer();
     const s = makeStream("u1");
     await handler(s.request, s.reply);
-    expect(vi.getTimerCount()).toBe(1);
+    expect(vi.getTimerCount()).toBe(2); // heartbeat + session deadline
 
     s.rawReq.emit("close");
     s.rawReq.emit("close");
@@ -366,7 +366,8 @@ describe("notification stream", () => {
     await vi.advanceTimersByTimeAsync(HEARTBEAT + SESSION_CHECK_TIMEOUT_MS);
     expect(s.raw.end).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(HEARTBEAT);
-    expect(mockDb.select).toHaveBeenCalledTimes(3); // connect + two re-checks
+    // connect reads the session and the user; each re-check adds one read
+    expect(mockDb.select).toHaveBeenCalledTimes(4);
     await vi.advanceTimersByTimeAsync(SESSION_CHECK_TIMEOUT_MS);
     expect(written(s.raw)).toContain("event: session-ended");
     expect(listenerCount("u1")).toBe(0);

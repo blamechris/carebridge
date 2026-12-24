@@ -72,7 +72,11 @@ export function registerNotificationSSE(server: FastifyInstance): void {
   // Closers for every open stream, used on server shutdown.
   const openStreams = new Set<() => void>();
 
+  // Set once shutdown starts, so a request still being set up opens nothing.
+  let shuttingDown = false;
+
   server.addHook("preClose", async () => {
+    shuttingDown = true;
     for (const close of [...openStreams]) close();
     await closeNotificationHub();
   });
@@ -151,6 +155,17 @@ export function registerNotificationSSE(server: FastifyInstance): void {
           cleanup();
           return reply.code(401).send({ error: "Authentication required" });
         }
+      }
+
+      // The request ended while the session was being read: nothing has
+      // been registered yet, so there is nothing to open or release.
+      if (closed) {
+        await reply.hijack();
+        return;
+      }
+      if (shuttingDown) {
+        cleanup();
+        return reply.code(503).send({ error: "Server is shutting down" });
       }
 
       unregister =
