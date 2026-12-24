@@ -7,6 +7,7 @@ import crypto from "node:crypto";
 export interface Context {
   db: ReturnType<typeof getDb>;
   user: User | null;
+  /** The `sessions.id` row id of the authenticated session. */
   sessionId: string | null;
   requestId: string;
   /**

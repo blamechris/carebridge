@@ -207,5 +207,5 @@ export async function authMiddleware(
     updated_at: row.updated_at,
   } satisfies User;
 
-  request.sessionId = sessionId;
+  request.sessionId = resolvedSessionId;
 }
