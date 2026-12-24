@@ -1,8 +1,7 @@
 "use client";
 
-import { useEffect } from "react";
 import { useRouter } from "next/navigation";
-import { useAuth } from "@/lib/auth";
+import { AuthGuard } from "@carebridge/portal-shared/auth-guard";
 import { trpc } from "@/lib/trpc";
 import { useMyPatientRecord } from "@/lib/use-my-patient";
 import {
@@ -21,8 +20,7 @@ import { EducationCard } from "@/components/EducationCard";
  * can power the clinician-portal if we choose to add clinician-side
  * talking points later.
  */
-export default function HealthInfoPage() {
-  const { user } = useAuth();
+function HealthInfoContent() {
   const router = useRouter();
 
   const { patient: myRecord, isLoading: patientLoading, isUnlinked } = useMyPatientRecord();
@@ -36,15 +34,6 @@ export default function HealthInfoPage() {
     { patientId: myRecord?.id ?? "" },
     { enabled: !!myRecord },
   );
-
-  // Redirect to /login from an effect, not inline during render, so Next
-  // doesn't warn about state updates while rendering and so the redirect
-  // doesn't fire twice on Strict-Mode double-renders.
-  useEffect(() => {
-    if (!user) router.replace("/login");
-  }, [user, router]);
-
-  if (!user) return null;
 
   const diagnoses = diagnosesQuery.data ?? [];
   const medications = medicationsQuery.data ?? [];
@@ -217,5 +206,13 @@ export default function HealthInfoPage() {
         </p>
       )}
     </div>
+  );
+}
+
+export default function HealthInfoPage() {
+  return (
+    <AuthGuard>
+      <HealthInfoContent />
+    </AuthGuard>
   );
 }

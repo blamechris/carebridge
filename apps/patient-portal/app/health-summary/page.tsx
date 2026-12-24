@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useAuth } from "@/lib/auth";
+import { AuthGuard } from "@carebridge/portal-shared/auth-guard";
 import { trpc } from "@/lib/trpc";
 import { useMyPatientRecord } from "@/lib/use-my-patient";
 
@@ -23,8 +23,7 @@ function statusColor(status?: string | null): string {
   }
 }
 
-export default function HealthSummaryPage() {
-  const { user } = useAuth();
+function HealthSummaryContent() {
   const router = useRouter();
 
   const { patient: myRecord, isLoading: patientLoading, isUnlinked } = useMyPatientRecord();
@@ -43,11 +42,6 @@ export default function HealthSummaryPage() {
     { patientId: myRecord?.id ?? "" },
     { enabled: !!myRecord },
   );
-
-  if (!user) {
-    router.push("/login");
-    return null;
-  }
 
   const diagnoses = diagnosesQuery.data ?? [];
   const allergies = allergiesQuery.data ?? [];
@@ -228,5 +222,13 @@ export default function HealthSummaryPage() {
         )}
       </section>
     </div>
+  );
+}
+
+export default function HealthSummaryPage() {
+  return (
+    <AuthGuard>
+      <HealthSummaryContent />
+    </AuthGuard>
   );
 }
