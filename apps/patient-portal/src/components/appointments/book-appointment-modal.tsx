@@ -81,6 +81,7 @@ export function BookAppointmentModal({
 
   const provider = careTeam.find((p) => p.provider_id === providerId);
   const slots = slotLoad.status === "loaded" ? slotLoad.slots : null;
+  const hasAvailableSlots = slots?.some((slot) => slot.available) ?? false;
   const hasAvailableSelection = !!selectedSlot && slots?.some(
     (slot) => slot.available && slot.start === selectedSlot.start && slot.end === selectedSlot.end,
   ) === true;
@@ -169,10 +170,12 @@ export function BookAppointmentModal({
                 </button>
               </div>
             )}
-            {date && slots?.length === 0 && (
-              <p style={{ color: "#999", fontSize: "0.85rem" }}>No slots available for this date. Try another day.</p>
-            )}
-            {date && slots && slots.length > 0 && (
+            <div role="status">
+              {date && slots && !hasAvailableSlots && (
+                <p style={{ color: "#999", fontSize: "0.85rem" }}>No slots available for this date. Try another day.</p>
+              )}
+            </div>
+            {date && slots && hasAvailableSlots && (
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(110px, 1fr))", gap: 6 }}>
                 {slots.map((s) => {
                   const selected = selectedSlot?.start === s.start;

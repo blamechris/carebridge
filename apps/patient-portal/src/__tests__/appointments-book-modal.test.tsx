@@ -71,6 +71,7 @@ describe("BookAppointmentModal", () => {
     await screen.findByTestId("slot-option-2026-04-20T15:00:00.000Z");
     const taken = screen.getByTestId("slot-option-2026-04-20T15:30:00.000Z") as HTMLButtonElement;
     expect(taken.disabled).toBe(true);
+    expect(screen.queryByText(/no slots available/i)).toBeNull();
   });
 
   it("emits the tRPC-ready payload on confirm", async () => {
@@ -139,6 +140,39 @@ describe("BookAppointmentModal", () => {
     fireEvent.change(screen.getByLabelText(/date/i), { target: { value: "2026-04-20" } });
 
     await screen.findByText(/no slots available/i);
+  });
+
+  it("prompts for another date when every returned time is unavailable", async () => {
+    const allUnavailable = slots.map((slot) => ({ ...slot, available: false }));
+    const laterSlots: SlotOption[] = [{
+      start: "2026-04-21T15:00:00.000Z",
+      end: "2026-04-21T15:30:00.000Z",
+      available: true,
+    }];
+    const onLoadSlots = vi.fn()
+      .mockResolvedValueOnce(allUnavailable)
+      .mockResolvedValueOnce(laterSlots);
+    renderModal({ onLoadSlots });
+
+    fireEvent.click(screen.getByLabelText(/dr\. smith/i));
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    fireEvent.click(screen.getByLabelText(/follow-up/i));
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    const dateInput = screen.getByLabelText(/date/i);
+    fireEvent.change(dateInput, { target: { value: "2026-04-20" } });
+
+    const message = await screen.findByText("No slots available for this date. Try another day.");
+    expect(screen.getByRole("status")).toContainElement(message);
+    expect(screen.queryAllByTestId(/^slot-option-/)).toHaveLength(0);
+    expect(screen.getByRole("button", { name: "Next" })).toBeDisabled();
+
+    fireEvent.change(dateInput, { target: { value: "2026-04-21" } });
+
+    const laterSlot = await screen.findByTestId(`slot-option-${laterSlots[0].start}`);
+    expect(screen.queryByText(/no slots available/i)).toBeNull();
+    expect(onLoadSlots).toHaveBeenLastCalledWith({ providerId: "prov-smith", date: "2026-04-21" });
+    fireEvent.click(laterSlot);
+    expect(screen.getByRole("button", { name: "Next" })).toBeEnabled();
   });
 
   it("shows an availability error and retries the same provider and date", async () => {
